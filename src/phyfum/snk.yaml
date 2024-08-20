@@ -17,7 +17,7 @@ cli:
     required: true
   luca_mode:
     type: str
-    help: "Should LUCA be fixed to birth or free (recomended when no normals available) [auto,free,fixed]"
+    help: "Should the LUCA time be estimated or fixed to the time of birth [auto,free,fixed]. It is expected to be fixed when the samples of interest are normal tissue, and free when the samples are pre-malignant/malignant tissue."
     enum: ["auto", "free", "fixed"]
     default: auto
     required: false
@@ -167,11 +167,11 @@ cli:
     required: false
   nchains:
     type: int
-    help: Number of independent runs in BEAST
+    help: Number of independent MCMC chains in BEAST
     default: 3
   seed:
     type: int
-    help: Set a seed for BEAST. Make it negative to inactivate this parameter
+    help: Set a seed for BEAST. Make it negative to deactivate this parameter
     default: 123
   workdir:
     type: path
