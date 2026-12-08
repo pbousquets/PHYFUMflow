@@ -1,4 +1,4 @@
-suppressPackageStartupMessages({ 
+suppressPackageStartupMessages({
   library(pacman)
   p_load(data.table, ggplot2, cowplot, ggbeeswarm)
 })
@@ -17,14 +17,14 @@ minBF <- 10
 aspectRatio=4/2
 
 #Input parsing
-ncellsRegex <- ".*\\.([0-9]+)cells\\..*" #Phyfum version
-basenameRegex <- "\\.[0-9]+cells\\..*" #Phyfum version
+n_cells_regex  <- ".*\\.([0-9]+)cells\\..*" #Phyfum version
+basename_regex <- "\\.[0-9]+cells\\..*" #Phyfum version
 
 #Output config
-plotName.allOutputSuffix <- "allS.pdf"
-selectedOutputSuffix <- "selectedS.csv"
-bestSOutputSuffix <- "bestFitS.csv"
-allOutputSuffix <- "allS.csv"
+plot_output_suffix <- "allS.pdf"
+selected_output_suffix <- "selectedS.csv"
+bestS_output_suffix <- "bestFitS.csv"
+all_output_suffix <- "allS.csv"
 #######################################
 
 #Parsing command-line arguments and checking input
@@ -33,12 +33,12 @@ args <- commandArgs(trailingOnly = TRUE) #Comment for debugging, uncomment to ru
 
 #DEBUG
 #######################################
-# ncellsRegex <- ".*S([0-9]+).*" #DEBUG version
-# basenameRegex <- "S[0-9]+.*" #DEBUG version
+# n_cells_regex  <- ".*S([0-9]+).*" #DEBUG version
+# basename_regex <- "S[0-9]+.*" #DEBUG version
 # baseDir <- "~/Downloads/short_worflow_res/test"
 # inDir <- "~/Downloads/short_worflow_res/test"
-# args <- c(baseDir, paste(sep="/",inDir,"169flipflopS3/169flipflopS3.MLE.csv"), 
-#           paste(sep="/",inDir,"169flipflopS4/169flipflopS4.MLE.csv"), 
+# args <- c(baseDir, paste(sep="/",inDir,"169flipflopS3/169flipflopS3.MLE.csv"),
+#           paste(sep="/",inDir,"169flipflopS4/169flipflopS4.MLE.csv"),
 #           paste(sep="/",inDir,"169flipflopS5/169flipflopS5.MLE.csv"),
 #           paste(sep="/",inDir,"169flipflopS6/169flipflopS6.MLE.csv"),
 #           paste(sep="/",inDir,"169flipflopS7/169flipflopS7.MLE.csv"),
@@ -53,8 +53,8 @@ if (length(args) <3) {
 
 baseDir=args[1]
 files=args[-c(1)]
-baseName <- gsub(x = basename(files[1]),pattern = basenameRegex,replacement = "")
-print(1111111)
+baseName <- gsub(x = basename(files[1]),pattern = basename_regex,replacement = "")
+
 if(!all(file.exists(files))){
   stop("ERROR: Not all input files exist. ",paste(files,collapse=", "))  ##ForPablo: this is probably not necessary if the pipeline checks that files exist before using this script
 }
@@ -63,19 +63,18 @@ if(!all(file.exists(files))){
 #Data collection and output
 #######################################
 theseDataRaw <- rbindlist(lapply(files,FUN = function(thisFile){
-  thisS <- as.numeric(gsub(ncellsRegex,"\\1",basename(thisFile)))
-  if(is.na(thisS)) stop(sprintf("The number of stem cells used for file %s was not detected properly",thisFile)) 
+  thisS <- as.numeric(gsub(n_cells_regex ,"\\1",basename(thisFile)))
+  if(is.na(thisS)) stop(sprintf("The number of stem cells used for file %s was not detected properly",thisFile))
   thisTable <- fread(thisFile)
   thisTable[,`:=`(S=thisS)]
   }))
-print(222222)
-print(theseDataRaw)
+
 theseData <- theseDataRaw[method!="AICm",] #We are not using AIC for now
-print(2.33)
+
 if(theseData[method=="PP",.N]) warning("Stepping stone and/or path sampling lML estimates not found. This script will use the less-accurate harmonic mean estimator, which is generally recommended against. In our simulation results, it has performed as well as PS and SS for the specific task of finding the optimum S parameter.")
-print(3333)
+
 #Data dump
-allOutputSFileName <- paste0(baseDir,"/",paste(sep=".",baseName,allOutputSuffix))
+allOutputSFileName <- paste0(baseDir,"/",paste(sep=".",baseName,all_output_suffix))
 write.csv(theseData,file = allOutputSFileName,quote = F,row.names = F)
 #######################################
 
@@ -95,18 +94,18 @@ thePlot <- ggplot(theseData,aes(x=S,y=lML,color=method))+
   scale_linetype_manual(name=NULL,values=2)+
   theme_cowplot()
 
-save_plot(file=paste(sep="/",baseDir,paste(sep=".",baseName,plotName.allOutputSuffix)),thePlot,base_height = 6,base_asp = aspectRatio)
+save_plot(file=paste(sep="/",baseDir,paste(sep=".",baseName,plotName.all_output_suffix)),thePlot,base_height = 6,base_asp = aspectRatio)
 #######################################
 
 #Model selection and final output
 #######################################
 bestFits <- theseData[order(-lML),.(lML=first(lML),S=first(S)),by=method]
-bestSFileName <- paste0(baseDir,"/",paste(sep=".",baseName,bestSOutputSuffix))
+bestSFileName <- paste0(baseDir,"/",paste(sep=".",baseName,bestS_output_suffix))
 write.csv(bestFits,file = bestSFileName,quote = F,row.names = F)
 
 #Output the valid ones under each of them
 validBFs <- theseData[order(-lML),.(valid=max(lML)-lML<=minBF,S,lML),by=method][valid==T,.(method,S,lML)]
-selectedFileName <- paste0(baseDir,"/",paste(sep=".",baseName,selectedOutputSuffix))
+selectedFileName <- paste0(baseDir,"/",paste(sep=".",baseName,selected_output_suffix))
 write.csv(validBFs,file = selectedFileName,quote = F,row.names = F)
 
 #Warn if the best fit value is in one of the extremes
