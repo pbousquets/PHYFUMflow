@@ -362,14 +362,14 @@ rule plot_posterior:
         minibetas = lambda wildcards: aggregate_input(wildcards),
         log = rules.logcombiner.output.combined_logs if NCHAINS > 1 else rules.logcombiner_one.output.combined_logs,
         best = rules.qc.output.mle,
-        tree = rules.plot_tree.output.consensus,
+        trees = rules.logcombiner.output.combined_trees if NCHAINS > 1 else rules.logcombiner_one.output.combined_trees,
     params:
         plot_post = plot_post,
     output: 
         "results/{patient}/{stemcell}cells/{patient}.posterior.pdf"
     shell:
         """
-        python3 {params.plot_post:q} --betas {input.minibetas:q} --log {input.log:q} --tree {input.tree:q} --output {output:q}
+        python3 {params.plot_post:q} --betas {input.minibetas:q} --log {input.log:q} --trees {input.trees:q} --output {output:q}
         """
 
 rule model_selection:
@@ -418,12 +418,12 @@ rule plot_posterior_integration:
     input:
         minibetas = lambda wildcards: aggregate_input(wildcards),
         log = "results/{patient}/integrated_solution/{patient}.overS.log",
-        tree = rules.plot_tree_integration.output.consensus,
+        trees = "results/{patient}/integrated_solution/{patient}.overS.trees",
     params:
         plot_post = plot_post,
     output: 
         "results/{patient}/integrated_solution/{patient}.posterior.pdf"
     shell:
         """
-        python3 {params.plot_post:q} --betas {input.minibetas:q} --log {input.log:q} --tree {input.tree:q} --output {output:q}
+        python3 {params.plot_post:q} --betas {input.minibetas:q} --log {input.log:q} --trees {input.trees:q} --output {output:q}
         """

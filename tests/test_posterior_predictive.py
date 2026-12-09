@@ -1,4 +1,6 @@
 from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 import numpy as np
@@ -26,6 +28,56 @@ def read_draws(rows, **options):
 
 
 class TestTreePredictive(TestCase):
+    def test_sampled_trees_match_draws_by_state_after_burnin(self):
+        base = {**POSTERIOR_ROW, "flipflop.lambda": 0.0, "flipflop.gamma": 0.0}
+        table = pd.DataFrame([
+            {**base, "state": "10"},
+            {**base, "state": "9007199254740993", "flipflop.mu": 0.3},
+            {**base, "state": "100", "flipflop.mu": "unused"},
+            {**base, "state": "2e+02", "flipflop.mu": 0.7},
+        ])
+        trace = predictive.read_posterior_log(StringIO(table.to_csv(sep="\t", index=False)), burnin=1)
+        with TemporaryDirectory() as directory:
+            trees_file = Path(directory) / "posterior.trees"
+            trees_file.write_text(
+                "#NEXUS\nBegin trees;\nTranslate 1 'sample A', 2 B;\n"
+                "TREE * STATE_200 = [&R] (1:1,2:1):2;\n"
+                "tree STATE_10 = [&R] (1:0,2:0);\n"
+                "tree STATE_9007199254740993 = [&R] (1:0,2:0):1;\n"
+                "End;\n"
+            )
+            matched, trees = predictive.match_posterior_trees(trace, trees_file)
+
+        self.assertEqual(list(matched.index), ["9007199254740993", "2e+02"])
+        self.assertEqual([tree.name for tree in trees], ["STATE_9007199254740993", "STATE_200"])
+        self.assertEqual([tip.name for tip in trees[0].get_terminals()], ["sample A", "B"])
+        draws = predictive.prepare_draws(matched, None, None, origin_frequencies=(1,) + (0,) * 9)
+        n_loci = 5_000
+        _, paired = predictive.simulate_posterior(trees, draws, ["sample A"], n_loci, np.random.default_rng(22))
+
+        # With only methylation from state U, each allele methylates at rate mu.
+        # The two trees contribute one and three years, including their root branches.
+        expected = 0.1 + 0.8 * (1 - np.exp(-np.array([0.3 * 1, 0.7 * 3])))
+        np.testing.assert_allclose(paired["sample A"].reshape(2, n_loci).mean(axis=1), expected, atol=0.01)
+
+    def test_tree_matching_rejects_ambiguous_or_unmatched_states(self):
+        with TemporaryDirectory() as directory:
+            trees_file = Path(directory) / "posterior.trees"
+            for states, tree_names, error in (
+                (["2", "2e0"], ["STATE_2"], "Duplicate BEAST states"),
+                ([2], ["STATE_2", "STATE_02"], "Duplicate BEAST state 2"),
+                ([4], ["STATE_2"], "No BEAST states match"),
+            ):
+                with self.subTest(states=states, tree_names=tree_names):
+                    trees_file.write_text(
+                        "#NEXUS\nBegin trees;\n"
+                        + "".join(f"tree {name} = [&R] (A:1,B:1);\n" for name in tree_names)
+                        + "End;\n"
+                    )
+                    trace = pd.DataFrame(index=pd.Index(states, name="state"))
+                    with self.assertRaisesRegex(ValueError, error):
+                        predictive.match_posterior_trees(trace, trees_file)
+
     def test_rate_matrix_matches_original_phyfum(self):
         # Unnormalized two-cell generator from PHYFUM's TestFlipFlopModel.
         expected = [

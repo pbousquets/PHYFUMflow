@@ -1,3 +1,7 @@
+import re
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
 import click
 import matplotlib.pyplot as plt
 import numpy as np
@@ -6,6 +10,7 @@ import seaborn as sns
 from Bio import Phylo
 from Bio.Nexus.Nexus import NexusError
 from Bio.Nexus.Trees import TreeError
+from Bio.Phylo.BaseTree import Tree
 from Bio.Phylo.NewickIO import NewickError
 from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.patches import Patch
@@ -114,7 +119,8 @@ def simulate_tree(tree, draw, n_loci, rng):
     else:
         # The default gives equal probability to fully unmethylated and fully methylated niches.
         lca_states = rng.integers(0, 2, size=n_loci) * (len(state_var) - 1)
-    states_at = {tree.root: evolve(lca_states, draw.stem_length)}
+    stem_length = getattr(draw, "stem_length", tree.root.branch_length or 0.0)
+    states_at = {tree.root: evolve(lca_states, stem_length)}
     predicted = {}
 
     # Sibling branches inherit the same per-locus states, then evolve independently.
@@ -138,6 +144,12 @@ def read_tree(tree_file):
         except (NexusError, TreeError, NewickError) as error:
             raise ValueError(f"Could not read tree {tree_file}. {error}") from error
 
+    prepare_tree(tree, tree_format)
+    return tree
+
+
+def prepare_tree(tree, tree_format):
+    """Validate branch lengths and return the normalized tip names."""
     for clade in tree.find_clades():
         if clade.branch_length is None:
             clade.branch_length = 0.0
@@ -154,7 +166,57 @@ def read_tree(tree_file):
     tip_names = {tip.name for tip in tips}
     if not all(tip_names) or len(tip_names) != len(tips):
         raise ValueError("Tree tips must have unique, non-empty names")
-    return tree
+    return tip_names
+
+
+def log_state(value):
+    """Parse a BEAST state without rounding large integers or scientific notation."""
+    try:
+        state = Decimal(str(value))
+    except InvalidOperation as error:
+        raise ValueError(f"Invalid BEAST state in posterior log {value!r}") from error
+    if not state.is_finite() or state < 0 or state != state.to_integral_value():
+        raise ValueError(f"Invalid BEAST state in posterior log {value!r}")
+    return state
+
+
+def match_posterior_trees(posterior, trees_file):
+    """Return the shared parameter draws and trees in log order."""
+    if posterior.index.name != "state":
+        raise ValueError("The first column of the BEAST posterior log must be state")
+    states = [log_state(value) for value in posterior.index]
+    retained_states = set(states)
+    if len(retained_states) != len(states):
+        raise ValueError("Duplicate BEAST states in the retained posterior log")
+
+    matched_trees = {}
+    seen_states = set()
+    tip_names = None
+    with open(trees_file, encoding="utf-8-sig") as handle:
+        try:
+            for tree in Phylo.parse(handle, "nexus"):
+                match = re.fullmatch(r"STATE_([0-9]+)", tree.name or "", flags=re.IGNORECASE)
+                if match is None:
+                    raise ValueError(f"Expected a BEAST tree name of the form STATE_<number>, got {tree.name!r}")
+                state = int(match[1])
+                if state in seen_states:
+                    raise ValueError(f"Duplicate BEAST state {state} in posterior tree file")
+                seen_states.add(state)
+                if state not in retained_states:
+                    continue
+                current_tips = prepare_tree(tree, "nexus")
+                if tip_names is None:
+                    tip_names = current_tips
+                elif current_tips != tip_names:
+                    raise ValueError(f"Posterior tree {tree.name} has a different set of tip names")
+                matched_trees[state] = tree
+        except (NexusError, TreeError, NewickError) as error:
+            raise ValueError(f"Could not read posterior trees from {trees_file}. {error}") from error
+
+    if not matched_trees:
+        raise ValueError("No BEAST states match between the retained posterior log and tree file")
+    rows = [row for row, state in enumerate(states) if state in matched_trees]
+    return posterior.iloc[rows], [matched_trees[states[row]] for row in rows]
 
 
 def posterior_value(posterior, source):
@@ -182,10 +244,21 @@ def read_origin_frequencies(posterior, sources, state_count):
     return probabilities / totals
 
 
-def read_posterior(log_file, burnin, tree_stem_length, luca_branch, *, origin_frequencies=None, founder_rates=None):
-    posterior = pd.read_csv(log_file, sep="\t", comment="#", index_col=0).iloc[burnin:]
+def read_posterior_log(log_file, burnin):
+    posterior = pd.read_csv(log_file, sep="\t", comment="#", index_col=0, dtype={"state": str}).iloc[burnin:]
     if posterior.empty:
         raise ValueError("No posterior samples remain after burn-in")
+    return posterior
+
+
+def read_posterior(log_file, burnin, tree_stem_length, luca_branch, *, origin_frequencies=None, founder_rates=None):
+    return prepare_draws(
+        read_posterior_log(log_file, burnin), tree_stem_length, luca_branch,
+        origin_frequencies=origin_frequencies, founder_rates=founder_rates,
+    )
+
+
+def prepare_draws(posterior, tree_stem_length, luca_branch, *, origin_frequencies=None, founder_rates=None):
     missing = POSTERIOR_COLUMNS.keys() - set(posterior.columns)
     if missing:
         raise ValueError(f"Missing posterior columns {', '.join(sorted(missing))}")
@@ -193,12 +266,15 @@ def read_posterior(log_file, burnin, tree_stem_length, luca_branch, *, origin_fr
     draws = posterior[list(POSTERIOR_COLUMNS)].rename(columns=POSTERIOR_COLUMNS)
     draws["nu"] = posterior.get("flipflop.nu", draws["mu"])
     draws["zeta"] = posterior.get("flipflop.zeta", draws["gamma"])
+    nonnegative_columns = ["lam", "mu", "gamma", "nu", "zeta", "clock_rate"]
     logged_stem = posterior.get("lca.branch", posterior.get("luca_branch", tree_stem_length))
-    draws["stem_length"] = logged_stem if luca_branch is None else luca_branch
+    stem_length = logged_stem if luca_branch is None else luca_branch
+    if stem_length is not None:
+        draws["stem_length"] = stem_length
+        nonnegative_columns.append("stem_length")
     draws["clock_rate"] = posterior.get("clock.rate", 1.0)
 
     has_founder = "founder.duration" in posterior.columns
-    nonnegative_columns = ["lam", "mu", "gamma", "nu", "zeta", "stem_length", "clock_rate"]
     if has_founder:
         draws["founder_duration"] = posterior["founder.duration"]
         nonnegative_columns.extend(["founder_duration", *FOUNDER_RATE_COLUMNS])
@@ -236,6 +312,10 @@ def read_posterior(log_file, burnin, tree_stem_length, luca_branch, *, origin_fr
 
 
 def simulate_posterior(tree, posterior, samples, n_loci, rng):
+    trees = [tree] * len(posterior) if isinstance(tree, Tree) else tree
+    if len(trees) != len(posterior):
+        raise ValueError("Expected one tree per posterior draw")
+
     # Keep all draws in the marginal histograms. For pair plots, retain a
     # shared subsample of draw/locus positions across tips to bound memory use.
     positions = np.sort(rng.choice(len(posterior) * n_loci, size=min(len(posterior), 10) * n_loci, replace=False))
@@ -243,8 +323,8 @@ def simulate_posterior(tree, posterior, samples, n_loci, rng):
     counts = {sample: np.zeros(len(BETA_BINS) - 1, dtype=np.int64) for sample in samples}
     paired = {sample: np.empty(len(positions)) for sample in samples}
 
-    for index, draw in enumerate(posterior.itertuples(index=False)):
-        predicted = simulate_tree(tree, draw, n_loci, rng)
+    for index, (draw, draw_tree) in enumerate(zip(posterior.itertuples(index=False), trees)):
+        predicted = simulate_tree(draw_tree, draw, n_loci, rng)
         selected = slice(offsets[index], offsets[index + 1])
         loci = positions[selected] % n_loci
         for sample in samples:
@@ -337,8 +417,12 @@ class PredictiveCommand(click.Command):
 @click.option("--betas", required=True, type=click.Path(exists=True, dir_okay=False), help="Observed beta CSV.")
 @click.option("--log", required=True, type=click.Path(exists=True, dir_okay=False), help="PHYFUM posterior log.")
 @click.option(
-    "--tree", "tree_file", required=True, type=click.Path(exists=True, dir_okay=False),
-    help="A single rooted NEXUS or Newick tree with branch lengths in years.",
+    "--trees", "trees_file", type=click.Path(exists=True, dir_okay=False),
+    help="BEAST posterior NEXUS tree trace. Defaults to the .trees file alongside the log.",
+)
+@click.option(
+    "--tree", "tree_file", type=click.Path(exists=True, dir_okay=False),
+    help="Use a single rooted NEXUS or Newick tree for all draws.",
 )
 @click.option("--output", required=True, type=click.Path(dir_okay=False), help="Output PDF.")
 @click.option(
@@ -361,21 +445,34 @@ class PredictiveCommand(click.Command):
     "--founder-rates", nargs=4, metavar="MU GAMMA NU ZETA",
     help="Founder rates as numbers or log columns. Defaults to sharing the corresponding niche rates.",
 )
-def main(betas, log, tree_file, output, burnin, seed, luca_branch, origin_frequencies, founder_rates):
+def main(betas, log, trees_file, tree_file, output, burnin, seed, luca_branch, origin_frequencies, founder_rates):
     """Plot posterior predictives under the three- or five-rate PHYFUM model.
 
     A log with founder.duration enables the separate origin-to-LCA phase.
     """
+    if tree_file is not None and trees_file is not None:
+        raise click.UsageError("Supply either --trees for posterior trees or --tree for a single tree.")
+    if tree_file is None and trees_file is None:
+        trees_file = Path(log).with_suffix(".trees")
+        if not trees_file.is_file():
+            raise click.UsageError(f"No tree trace at {trees_file}. Supply --trees or --tree.")
     if len(origin_frequencies) == 1 and "," in origin_frequencies[0]:
         origin_frequencies = tuple(value.strip() for value in origin_frequencies[0].split(","))
+    options = {"origin_frequencies": origin_frequencies or None, "founder_rates": founder_rates}
+
     try:
-        tree = read_tree(tree_file)
-        posterior = read_posterior(
-            log, burnin, tree.root.branch_length, luca_branch,
-            origin_frequencies=origin_frequencies or None, founder_rates=founder_rates,
-        )
+        if tree_file is not None:
+            first_tree = read_tree(tree_file)
+            trees = first_tree
+            posterior = read_posterior(log, burnin, first_tree.root.branch_length, luca_branch, **options)
+        else:
+            trace = read_posterior_log(log, burnin)
+            matched, trees = match_posterior_trees(trace, trees_file)
+            first_tree = trees[0]
+            posterior = prepare_draws(matched, None, luca_branch, **options)
+            click.echo(f"Matched trees for {len(matched)} of {len(trace)} retained BEAST log states.")
         data = pd.read_csv(betas, index_col=0)
-        tip_names = {tip.name for tip in tree.get_terminals()}
+        tip_names = {tip.name for tip in first_tree.get_terminals()}
         samples = [sample for sample in data.columns if sample in tip_names]
         if not samples:
             raise ValueError("No beta CSV columns match tree tips")
@@ -389,7 +486,7 @@ def main(betas, log, tree_file, output, burnin, seed, luca_branch, origin_freque
 
     click.echo(f"Simulating {len(posterior)} draws for {len(observed)} loci across {len(samples)} matched samples.")
     rng = np.random.default_rng(seed)
-    counts, paired = simulate_posterior(tree, posterior, samples, len(observed), rng)
+    counts, paired = simulate_posterior(trees, posterior, samples, len(observed), rng)
 
     with PdfPages(output) as pdf:
         for sample in samples:
