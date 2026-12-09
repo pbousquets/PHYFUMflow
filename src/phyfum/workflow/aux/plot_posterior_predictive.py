@@ -21,6 +21,8 @@ POSTERIOR_COLUMNS = {
     "errorModel.etaOffset": "eta",
     "errorModel.kappaScale": "kappa",
 }
+FOUNDER_RATE_COLUMNS = {"founder_mu": "mu", "founder_gamma": "gamma", "founder_nu": "nu", "founder_zeta": "zeta"}
+ORIGIN_FREQUENCY_COLUMNS = ["origin_u", "origin_h", "origin_m"]
 BETA_BINS = np.linspace(0.0, 1.0, 101)
 DATA_COLOR = "tab:blue"
 PREDICTIVE_COLOR = "tab:red"
@@ -31,8 +33,10 @@ def generate_state_var(stem_cells):
     return [(k, m) for m in range(stem_cells + 1) for k in range(stem_cells - m + 1)]
 
 
-def generate_rate_matrix(stem_cells, lam, mu, gamma, state_var):
-    """Return the original PHYFUM generator with parent states on rows."""
+def generate_rate_matrix(stem_cells, lam, mu, gamma, state_var, *, nu=None, zeta=None):
+    """Return the PHYFUM niche generator with parent states on rows."""
+    nu = mu if nu is None else nu
+    zeta = gamma if zeta is None else zeta
     replacement = lam / (stem_cells - 1)
     state_indices = {state: index for index, state in enumerate(state_var)}
     rates = np.zeros((len(state_var), len(state_var)))
@@ -42,8 +46,8 @@ def generate_rate_matrix(stem_cells, lam, mu, gamma, state_var):
         transitions = (
             ((k + 1, m), unmethylated * (k * replacement + 2 * mu)),
             ((k, m + 1), unmethylated * m * replacement),
-            ((k - 1, m + 1), k * (m * replacement + mu)),
-            ((k - 1, m), k * (unmethylated * replacement + gamma)),
+            ((k - 1, m + 1), k * (m * replacement + nu)),
+            ((k - 1, m), k * (unmethylated * replacement + zeta)),
             ((k, m - 1), m * unmethylated * replacement),
             ((k + 1, m - 1), m * (k * replacement + 2 * gamma)),
         )
@@ -61,11 +65,29 @@ def transition_matrix(rates, elapsed_time):
     return probabilities / probabilities.sum(axis=1, keepdims=True)
 
 
+def founder_state_probabilities(draw):
+    """Evolve the origin frequencies in unmethylated, hemi- and fully methylated order."""
+    origin = np.array([draw.origin_u, draw.origin_h, draw.origin_m])
+    if draw.founder_duration == 0:
+        return origin
+    mu, gamma, nu, zeta = draw.founder_mu, draw.founder_gamma, draw.founder_nu, draw.founder_zeta
+    rates = np.array([
+        [-2 * mu, 2 * mu, 0],
+        [zeta, -(nu + zeta), nu],
+        [0, 2 * gamma, -2 * gamma],
+    ])
+    # The founder evolves in absolute time, independent of the niche clock and replacement.
+    return origin @ transition_matrix(rates, draw.founder_duration)
+
+
 def simulate_tree(tree, draw, n_loci, rng):
     """Simulate the same loci at every tip under one posterior draw."""
     stem_cells = int(draw.stem_cells)
     state_var = generate_state_var(stem_cells)
-    rates = generate_rate_matrix(stem_cells, draw.lam, draw.mu, draw.gamma, state_var)
+    rates = generate_rate_matrix(
+        stem_cells, draw.lam, draw.mu, draw.gamma, state_var,
+        nu=getattr(draw, "nu", None), zeta=getattr(draw, "zeta", None),
+    )
     fractions = np.array([k + 2 * m for k, m in state_var]) / (2 * stem_cells)
     means = draw.delta + (draw.eta - draw.delta) * fractions
     alpha, beta = means * draw.kappa, (1 - means) * draw.kappa
@@ -83,9 +105,15 @@ def simulate_tree(tree, draw, n_loci, rng):
             child_states[loci] = rng.choice(len(state_var), size=loci.size, p=probabilities[state])
         return child_states
 
-    # PHYFUMflow starts each locus fully methylated or unmethylated with equal probability.
-    ancestor_states = rng.integers(0, 2, size=n_loci) * (len(state_var) - 1)
-    states_at = {tree.root: evolve(ancestor_states, draw.stem_length)}
+    if hasattr(draw, "founder_duration"):
+        # Clonal expansion copies the founder's diploid state into all S niche cells.
+        lca_states = rng.choice(
+            [0, stem_cells, len(state_var) - 1], size=n_loci, p=founder_state_probabilities(draw),
+        )
+    else:
+        # The regular model starts the niche fully methylated or unmethylated with equal probability.
+        lca_states = rng.integers(0, 2, size=n_loci) * (len(state_var) - 1)
+    states_at = {tree.root: evolve(lca_states, draw.stem_length)}
     predicted = {}
 
     # Sibling branches inherit the same per-locus states, then evolve independently.
@@ -128,27 +156,62 @@ def read_tree(tree_file):
     return tree
 
 
-def read_posterior(log_file, burnin, tree_stem_length, luca_branch):
+def posterior_value(posterior, source):
+    """Resolve a CLI value to a fixed number or a trace column."""
+    if source in posterior.columns:
+        return posterior[source]
+    try:
+        return float(source)
+    except ValueError as error:
+        raise ValueError(f"Expected a number or posterior column name, got {source!r}") from error
+
+
+def read_posterior(log_file, burnin, tree_stem_length, luca_branch, *, origin_frequencies=None, founder_rates=None):
     posterior = pd.read_csv(log_file, sep="\t", comment="#", index_col=0).iloc[burnin:]
     if posterior.empty:
         raise ValueError("No posterior samples remain after burn-in")
-    if {"flipflop.nu", "flipflop.zeta", "founder.duration"}.intersection(posterior.columns):
-        raise ValueError("Expected a log from the original three-rate PHYFUM model")
     missing = POSTERIOR_COLUMNS.keys() - set(posterior.columns)
     if missing:
         raise ValueError(f"Missing posterior columns {', '.join(sorted(missing))}")
 
     draws = posterior[list(POSTERIOR_COLUMNS)].rename(columns=POSTERIOR_COLUMNS)
-    draws["stem_length"] = posterior.get("luca_branch", tree_stem_length) if luca_branch is None else luca_branch
+    draws["nu"] = posterior.get("flipflop.nu", draws["mu"])
+    draws["zeta"] = posterior.get("flipflop.zeta", draws["gamma"])
+    logged_stem = posterior.get("lca.branch", posterior.get("luca_branch", tree_stem_length))
+    draws["stem_length"] = logged_stem if luca_branch is None else luca_branch
     draws["clock_rate"] = posterior.get("clock.rate", 1.0)
+
+    has_founder = "founder.duration" in posterior.columns
+    nonnegative_columns = ["lam", "mu", "gamma", "nu", "zeta", "stem_length", "clock_rate"]
+    if has_founder:
+        draws["founder_duration"] = posterior["founder.duration"]
+        nonnegative_columns.extend(["founder_duration", *FOUNDER_RATE_COLUMNS])
+        if founder_rates is None:
+            for column, shared_rate in FOUNDER_RATE_COLUMNS.items():
+                draws[column] = draws[shared_rate]
+        else:
+            for column, source in zip(FOUNDER_RATE_COLUMNS, founder_rates):
+                draws[column] = posterior_value(posterior, source)
+        if origin_frequencies is None:
+            origin_frequencies = (0.5, 0.0, 0.5)
+        for column, source in zip(ORIGIN_FREQUENCY_COLUMNS, origin_frequencies):
+            draws[column] = posterior_value(posterior, source)
+    elif "lca.fraction" in posterior.columns or origin_frequencies is not None or founder_rates is not None:
+        raise ValueError("A posterior log with founder.duration is required for the origin-to-LCA model")
     draws = draws.astype(float)
 
     if not np.isfinite(draws.to_numpy()).all():
         raise ValueError("Posterior parameters must be finite numbers")
     if ((draws.stem_cells < 2) | (draws.stem_cells % 1 != 0)).any():
         raise ValueError("The number of stem cells must be an integer of at least two")
-    if (draws[["lam", "mu", "gamma", "stem_length", "clock_rate"]] < 0).any().any():
-        raise ValueError("Posterior rates and stem lengths must be non-negative")
+    if (draws[nonnegative_columns] < 0).any().any():
+        raise ValueError("Posterior rates and branch durations must be non-negative")
+    if has_founder:
+        origin = draws[ORIGIN_FREQUENCY_COLUMNS]
+        totals = origin.sum(axis=1)
+        if (origin < 0).any().any() or not np.allclose(totals, 1.0, rtol=0, atol=1e-8):
+            raise ValueError("Origin frequencies must be non-negative and sum to one for every draw")
+        draws[ORIGIN_FREQUENCY_COLUMNS] = origin.div(totals, axis=0)
     offsets = draws[["delta", "eta"]]
     if ((offsets <= 0) | (offsets >= 1)).any().any() or (draws.kappa <= 0).any():
         raise ValueError("Beta error model offsets must lie in (0, 1) and kappa must be positive")
@@ -241,14 +304,28 @@ def plot_pairs(observed, counts, paired):
 )
 @click.option("--seed", type=click.IntRange(min=0), help="Random seed for reproducible simulations.")
 @click.option(
-    "--luca-branch", "--luca_branch", type=click.FloatRange(min=0),
-    help="Override the stem length in years. Defaults to the logged luca_branch or the tree's root length.",
+    "--lca-branch", "--luca-branch", "--luca_branch", "luca_branch", type=click.FloatRange(min=0),
+    help="Override the LCA-to-MRCA stem in years. Defaults to logged lca.branch, luca_branch, or the tree's root length.",
 )
-def main(betas, log, tree_file, output, burnin, seed, luca_branch):
-    """Plot posterior predictives on a tree under the original three-rate PHYFUM model."""
+@click.option(
+    "--origin-frequencies", nargs=3, metavar="U H M",
+    help="Founder origin probabilities as numbers or log columns. Defaults to 0.5 0 0.5.",
+)
+@click.option(
+    "--founder-rates", nargs=4, metavar="MU GAMMA NU ZETA",
+    help="Founder rates as numbers or log columns. Defaults to sharing the corresponding niche rates.",
+)
+def main(betas, log, tree_file, output, burnin, seed, luca_branch, origin_frequencies, founder_rates):
+    """Plot posterior predictives under the three- or five-rate PHYFUM model.
+
+    A log with founder.duration enables the separate origin-to-LCA phase.
+    """
     try:
         tree = read_tree(tree_file)
-        posterior = read_posterior(log, burnin, tree.root.branch_length, luca_branch)
+        posterior = read_posterior(
+            log, burnin, tree.root.branch_length, luca_branch,
+            origin_frequencies=origin_frequencies, founder_rates=founder_rates,
+        )
         data = pd.read_csv(betas, index_col=0)
         tip_names = {tip.name for tip in tree.get_terminals()}
         samples = [sample for sample in data.columns if sample in tip_names]

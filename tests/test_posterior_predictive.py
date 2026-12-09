@@ -8,6 +8,23 @@ from Bio import Phylo
 from src.phyfum.workflow.aux import plot_posterior_predictive as predictive
 
 
+POSTERIOR_ROW = {
+    "state": 0,
+    "alignment.stemCells": 3,
+    "flipflop.lambda": 0.7,
+    "flipflop.mu": 0.3,
+    "flipflop.gamma": 0.2,
+    "errorModel.deltaOffset": 0.1,
+    "errorModel.etaOffset": 0.9,
+    "errorModel.kappaScale": 2000,
+}
+
+
+def read_draws(rows, **options):
+    trace = pd.DataFrame(rows).to_csv(sep="\t", index=False)
+    return predictive.read_posterior(StringIO(trace), 0, 99.0, None, **options)
+
+
 class TestTreePredictive(TestCase):
     def test_rate_matrix_matches_original_phyfum(self):
         # Unnormalized two-cell generator from PHYFUM's TestFlipFlopModel.
@@ -22,6 +39,71 @@ class TestTreePredictive(TestCase):
         states = predictive.generate_state_var(2)
         rates = predictive.generate_rate_matrix(2, 0.95, 0.05, 0.05, states)
         np.testing.assert_allclose(rates, expected)
+
+    def test_five_rate_matrix_matches_phyfum(self):
+        # Independent-rate generator from PHYFUM's TestFlipFlopFourRates.
+        expected = [
+            [-1.2, 1.2, 0, 0, 0, 0],
+            [1.2, -2.9, 1.3, 0.4, 0, 0],
+            [0, 1.0, -1.8, 0, 0.8, 0],
+            [0.7, 0.4, 0, -2.4, 0.6, 0.7],
+            [0, 0, 1.1, 0.5, -2.7, 1.1],
+            [0, 0, 0, 0, 0.8, -0.8],
+        ]
+        states = predictive.generate_state_var(2)
+        rates = predictive.generate_rate_matrix(2, 0.7, 0.3, 0.2, states, nu=0.4, zeta=0.5)
+        np.testing.assert_allclose(rates, expected)
+
+    def test_reads_legacy_and_current_stem_names_and_optional_rates(self):
+        for branch_column, rates, expected in (
+            ("luca_branch", {}, (0.3, 0.2)),
+            ("lca.branch", {"flipflop.nu": 0.4}, (0.4, 0.2)),
+            ("lca.branch", {"flipflop.zeta": 0.5}, (0.3, 0.5)),
+            ("lca.branch", {"flipflop.nu": 0.4, "flipflop.zeta": 0.5}, (0.4, 0.5)),
+        ):
+            with self.subTest(branch_column=branch_column, rates=rates):
+                draws = read_draws([{**POSTERIOR_ROW, branch_column: 1.5, **rates}])
+                draw = next(draws.itertuples(index=False))
+                self.assertEqual((draw.nu, draw.zeta), expected)
+                self.assertEqual(draw.stem_length, 1.5)
+                self.assertNotIn("founder_duration", draws.columns)
+
+    def test_founder_evolves_before_clonal_expansion_and_niche_stem(self):
+        tree = Phylo.read(StringIO("(a:0,b:0);"), "newick")
+        shared = {
+            **POSTERIOR_ROW, "lca.branch": 1.0, "flipflop.mu": 0, "flipflop.gamma": 0,
+            "flipflop.nu": 0.45, "custom.nu": 0.5,
+        }
+        rows = [
+            {**shared, "founder.duration": 0.0, "clock.rate": 2.0, "U": 0.0, "H": 1.0},
+            {**shared, "founder.duration": 2.0, "clock.rate": 0.0, "U": 1.0, "H": 0.0},
+        ]
+        defaults = next(read_draws(rows).itertuples(index=False))
+        self.assertEqual((defaults.founder_mu, defaults.founder_nu), (0.0, 0.45))
+        self.assertEqual((defaults.origin_u, defaults.origin_h, defaults.origin_m), (0.5, 0.0, 0.5))
+        draws = read_draws(
+            rows, origin_frequencies=("U", "H", "0"), founder_rates=("0.4", "0", "custom.nu", "0"),
+        )
+        at_origin, evolved = draws.itertuples(index=False)
+
+        # At zero founder duration a hemimethylated founder gives S hemimethylated cells.
+        # In the niche phase, each hemimethylated cell reaches M at rate nu.
+        np.testing.assert_array_equal(predictive.founder_state_probabilities(at_origin), [0, 1, 0])
+        rng = np.random.default_rng(123)
+        predicted = predictive.simulate_tree(tree, at_origin, 8_000, rng)["a"]
+        expected_fraction = 1 - 0.5 * np.exp(-0.45 * 2.0)
+        self.assertAlmostEqual(predicted.mean(), 0.1 + 0.8 * expected_fraction, delta=0.01)
+
+        # Irreversible founder evolution U -> H -> M at rates 0.8 and 0.5.
+        # The stopped niche clock leaves only founder evolution and observation noise.
+        unmethylated = np.exp(-0.8 * 2)
+        hemi = 0.8 / 0.3 * (np.exp(-0.5 * 2) - unmethylated)
+        expected = [unmethylated, hemi, 1 - unmethylated - hemi]
+        np.testing.assert_allclose(predictive.founder_state_probabilities(evolved), expected)
+        simulated = predictive.simulate_tree(tree, evolved, 8_000, rng)
+        states = np.digitize(simulated["a"], [0.3, 0.7])
+        np.testing.assert_array_equal(states, np.digitize(simulated["b"], [0.3, 0.7]))
+        np.testing.assert_allclose(np.bincount(states, minlength=3) / states.size, expected, atol=0.02)
 
     def test_predictive_pairs_share_locus_states_on_the_tree(self):
         tree = Phylo.read(StringIO("((a:0,b:0):2,c:0);"), "newick")
