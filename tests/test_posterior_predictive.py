@@ -68,6 +68,34 @@ class TestTreePredictive(TestCase):
                 self.assertEqual(draw.stem_length, 1.5)
                 self.assertNotIn("founder_duration", draws.columns)
 
+    def test_regular_origin_frequencies_follow_phyfum_state_order(self):
+        tree = Phylo.read(StringIO("(a:0,b:0);"), "newick")
+        rows = [
+            {**POSTERIOR_ROW, "luca_branch": 0.0, "f2": 1.0, "f7": 0.0},
+            {**POSTERIOR_ROW, "luca_branch": 0.0, "f2": 0.0, "f7": 1.0},
+        ]
+        draws = read_draws(rows, origin_frequencies=(0, 0, "f2", 0, 0, 0, 0, "f7", 0, 0))
+        rng = np.random.default_rng(123)
+
+        # For S=3, states 2 and 7 correspond to two hemi and two fully methylated cells, respectively.
+        for draw, fraction in zip(draws.itertuples(index=False), (1 / 3, 2 / 3)):
+            predicted = predictive.simulate_tree(tree, draw, 1_000, rng)["a"]
+            self.assertAlmostEqual(predicted.mean(), 0.1 + 0.8 * fraction, delta=0.005)
+
+    def test_origin_frequency_lengths_depend_on_the_model(self):
+        for row, values, error in (
+            (POSTERIOR_ROW, (0.5, 0, 0.5), "Expected 10 origin frequencies"),
+            ({**POSTERIOR_ROW, "founder.duration": 0}, (0.1,) * 10, "Expected 3 origin frequencies"),
+            ({**POSTERIOR_ROW, "founder.duration": 0}, (0.5, -0.1, 0.6), "non-negative"),
+            (POSTERIOR_ROW, (0.05,) * 10, "sum to one"),
+        ):
+            with self.subTest(row=row, values=values), self.assertRaisesRegex(ValueError, error):
+                read_draws([row], origin_frequencies=values)
+        mixed_counts = [POSTERIOR_ROW, {**POSTERIOR_ROW, "alignment.stemCells": 4}]
+        with self.assertRaisesRegex(ValueError, "same stem-cell count"):
+            read_draws(mixed_counts, origin_frequencies=(0.1,) * 10)
+        self.assertEqual(len(read_draws(mixed_counts)), 2)
+
     def test_founder_evolves_before_clonal_expansion_and_niche_stem(self):
         tree = Phylo.read(StringIO("(a:0,b:0);"), "newick")
         shared = {
@@ -76,11 +104,11 @@ class TestTreePredictive(TestCase):
         }
         rows = [
             {**shared, "founder.duration": 0.0, "clock.rate": 2.0, "U": 0.0, "H": 1.0},
-            {**shared, "founder.duration": 2.0, "clock.rate": 0.0, "U": 1.0, "H": 0.0},
+            {**shared, "founder.duration": 2.0, "clock.rate": 0.0, "U": 1.0, "H": 0.0, "alignment.stemCells": 4},
         ]
         defaults = next(read_draws(rows).itertuples(index=False))
         self.assertEqual((defaults.founder_mu, defaults.founder_nu), (0.0, 0.45))
-        self.assertEqual((defaults.origin_u, defaults.origin_h, defaults.origin_m), (0.5, 0.0, 0.5))
+        np.testing.assert_array_equal(defaults.origin_frequencies, [0.5, 0.0, 0.5])
         draws = read_draws(
             rows, origin_frequencies=("U", "H", "0"), founder_rates=("0.4", "0", "custom.nu", "0"),
         )

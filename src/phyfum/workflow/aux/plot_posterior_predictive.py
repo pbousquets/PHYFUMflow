@@ -22,7 +22,6 @@ POSTERIOR_COLUMNS = {
     "errorModel.kappaScale": "kappa",
 }
 FOUNDER_RATE_COLUMNS = {"founder_mu": "mu", "founder_gamma": "gamma", "founder_nu": "nu", "founder_zeta": "zeta"}
-ORIGIN_FREQUENCY_COLUMNS = ["origin_u", "origin_h", "origin_m"]
 BETA_BINS = np.linspace(0.0, 1.0, 101)
 DATA_COLOR = "tab:blue"
 PREDICTIVE_COLOR = "tab:red"
@@ -67,7 +66,7 @@ def transition_matrix(rates, elapsed_time):
 
 def founder_state_probabilities(draw):
     """Evolve the origin frequencies in unmethylated, hemi- and fully methylated order."""
-    origin = np.array([draw.origin_u, draw.origin_h, draw.origin_m])
+    origin = draw.origin_frequencies
     if draw.founder_duration == 0:
         return origin
     mu, gamma, nu, zeta = draw.founder_mu, draw.founder_gamma, draw.founder_nu, draw.founder_zeta
@@ -110,8 +109,10 @@ def simulate_tree(tree, draw, n_loci, rng):
         lca_states = rng.choice(
             [0, stem_cells, len(state_var) - 1], size=n_loci, p=founder_state_probabilities(draw),
         )
+    elif hasattr(draw, "origin_frequencies"):
+        lca_states = rng.choice(len(state_var), size=n_loci, p=draw.origin_frequencies)
     else:
-        # The regular model starts the niche fully methylated or unmethylated with equal probability.
+        # The default gives equal probability to fully unmethylated and fully methylated niches.
         lca_states = rng.integers(0, 2, size=n_loci) * (len(state_var) - 1)
     states_at = {tree.root: evolve(lca_states, draw.stem_length)}
     predicted = {}
@@ -166,6 +167,21 @@ def posterior_value(posterior, source):
         raise ValueError(f"Expected a number or posterior column name, got {source!r}") from error
 
 
+def read_origin_frequencies(posterior, sources, state_count):
+    """Read one probability per origin state and normalize rounding errors."""
+    if len(sources) != state_count:
+        raise ValueError(f"Expected {state_count} origin frequencies, got {len(sources)}")
+    probabilities = pd.DataFrame(
+        {i: posterior_value(posterior, source) for i, source in enumerate(sources)},
+        index=posterior.index,
+        dtype=float,
+    ).to_numpy()
+    totals = probabilities.sum(axis=1, keepdims=True)
+    if (probabilities < 0).any() or not np.allclose(totals, 1.0, rtol=0, atol=1e-8):
+        raise ValueError("Origin frequencies must be finite, non-negative, and sum to one for every draw")
+    return probabilities / totals
+
+
 def read_posterior(log_file, burnin, tree_stem_length, luca_branch, *, origin_frequencies=None, founder_rates=None):
     posterior = pd.read_csv(log_file, sep="\t", comment="#", index_col=0).iloc[burnin:]
     if posterior.empty:
@@ -192,11 +208,7 @@ def read_posterior(log_file, burnin, tree_stem_length, luca_branch, *, origin_fr
         else:
             for column, source in zip(FOUNDER_RATE_COLUMNS, founder_rates):
                 draws[column] = posterior_value(posterior, source)
-        if origin_frequencies is None:
-            origin_frequencies = (0.5, 0.0, 0.5)
-        for column, source in zip(ORIGIN_FREQUENCY_COLUMNS, origin_frequencies):
-            draws[column] = posterior_value(posterior, source)
-    elif "lca.fraction" in posterior.columns or origin_frequencies is not None or founder_rates is not None:
+    elif "lca.fraction" in posterior.columns or founder_rates is not None:
         raise ValueError("A posterior log with founder.duration is required for the origin-to-LCA model")
     draws = draws.astype(float)
 
@@ -206,15 +218,20 @@ def read_posterior(log_file, burnin, tree_stem_length, luca_branch, *, origin_fr
         raise ValueError("The number of stem cells must be an integer of at least two")
     if (draws[nonnegative_columns] < 0).any().any():
         raise ValueError("Posterior rates and branch durations must be non-negative")
-    if has_founder:
-        origin = draws[ORIGIN_FREQUENCY_COLUMNS]
-        totals = origin.sum(axis=1)
-        if (origin < 0).any().any() or not np.allclose(totals, 1.0, rtol=0, atol=1e-8):
-            raise ValueError("Origin frequencies must be non-negative and sum to one for every draw")
-        draws[ORIGIN_FREQUENCY_COLUMNS] = origin.div(totals, axis=0)
     offsets = draws[["delta", "eta"]]
     if ((offsets <= 0) | (offsets >= 1)).any().any() or (draws.kappa <= 0).any():
         raise ValueError("Beta error model offsets must lie in (0, 1) and kappa must be positive")
+
+    if has_founder:
+        sources = (0.5, 0.0, 0.5) if origin_frequencies is None else origin_frequencies
+        draws["origin_frequencies"] = list(read_origin_frequencies(posterior, sources, state_count=3))
+    elif origin_frequencies is not None:
+        stem_cell_counts = draws.stem_cells.unique()
+        if len(stem_cell_counts) != 1:
+            raise ValueError("A custom niche origin distribution requires the same stem-cell count in every draw")
+        stem_cells = int(stem_cell_counts[0])
+        state_count = (stem_cells + 1) * (stem_cells + 2) // 2
+        draws["origin_frequencies"] = list(read_origin_frequencies(posterior, origin_frequencies, state_count))
     return draws
 
 
@@ -290,7 +307,33 @@ def plot_pairs(observed, counts, paired):
     return fig
 
 
-@click.command()
+class PredictiveCommand(click.Command):
+    def parse_args(self, ctx, args):
+        # Click options have a fixed arity. Pass each supplied frequency as an
+        # occurrence of the same option so the vector can match either state space.
+        options = []
+        index = 0
+        while index < len(args):
+            arg = args[index]
+            index += 1
+            if arg == "--":
+                options.extend(args[index - 1:])
+                break
+            name, separator, value = arg.partition("=")
+            if name != "--origin-frequencies":
+                options.append(arg)
+                continue
+            values = [value] if separator else []
+            while index < len(args) and not args[index].startswith("--"):
+                values.append(args[index])
+                index += 1
+            if not values:
+                raise click.BadOptionUsage(name, "Supply an origin frequency vector.", ctx=ctx)
+            options.extend(f"{name}={value}" for value in values)
+        return super().parse_args(ctx, options)
+
+
+@click.command(cls=PredictiveCommand)
 @click.option("--betas", required=True, type=click.Path(exists=True, dir_okay=False), help="Observed beta CSV.")
 @click.option("--log", required=True, type=click.Path(exists=True, dir_okay=False), help="PHYFUM posterior log.")
 @click.option(
@@ -308,8 +351,11 @@ def plot_pairs(observed, counts, paired):
     help="Override the LCA-to-MRCA stem in years. Defaults to logged lca.branch, luca_branch, or the tree's root length.",
 )
 @click.option(
-    "--origin-frequencies", nargs=3, metavar="U H M",
-    help="Founder origin probabilities as numbers or log columns. Defaults to 0.5 0 0.5.",
+    "--origin-frequencies", multiple=True, metavar="FREQUENCY...",
+    help=(
+        "Origin probabilities as numbers or log columns. Supply three with a founder or one per niche state. "
+        "Defaults to equal probability on the fully unmethylated and fully methylated states."
+    ),
 )
 @click.option(
     "--founder-rates", nargs=4, metavar="MU GAMMA NU ZETA",
@@ -320,11 +366,13 @@ def main(betas, log, tree_file, output, burnin, seed, luca_branch, origin_freque
 
     A log with founder.duration enables the separate origin-to-LCA phase.
     """
+    if len(origin_frequencies) == 1 and "," in origin_frequencies[0]:
+        origin_frequencies = tuple(value.strip() for value in origin_frequencies[0].split(","))
     try:
         tree = read_tree(tree_file)
         posterior = read_posterior(
             log, burnin, tree.root.branch_length, luca_branch,
-            origin_frequencies=origin_frequencies, founder_rates=founder_rates,
+            origin_frequencies=origin_frequencies or None, founder_rates=founder_rates,
         )
         data = pd.read_csv(betas, index_col=0)
         tip_names = {tip.name for tip in tree.get_terminals()}
