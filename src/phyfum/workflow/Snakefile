@@ -362,16 +362,14 @@ rule plot_posterior:
         minibetas = lambda wildcards: aggregate_input(wildcards),
         log = rules.logcombiner.output.combined_logs if NCHAINS > 1 else rules.logcombiner_one.output.combined_logs,
         best = rules.qc.output.mle,
-        patientInfo = config.get("patientInfo"),
+        tree = rules.plot_tree.output.consensus,
     params:
-        age_col = age_col,
-        sample_col = sample_col,
         plot_post = plot_post,
     output: 
         "results/{patient}/{stemcell}cells/{patient}.posterior.pdf"
     shell:
         """
-        python3 {params.plot_post} --betas {input.minibetas} --log {input.log} --samplesheet {input.patientInfo} --age_col {params.age_col} --sample_col {params.sample_col} --output {output}
+        python3 {params.plot_post:q} --betas {input.minibetas:q} --log {input.log:q} --tree {input.tree:q} --output {output:q}
         """
 
 rule model_selection:
@@ -420,14 +418,12 @@ rule plot_posterior_integration:
     input:
         minibetas = lambda wildcards: aggregate_input(wildcards),
         log = "results/{patient}/integrated_solution/{patient}.overS.log",
-        patientInfo = config.get("patientInfo"),
+        tree = rules.plot_tree_integration.output.consensus,
     params:
-        age_col = age_col,
-        sample_col = sample_col,
         plot_post = plot_post,
     output: 
         "results/{patient}/integrated_solution/{patient}.posterior.pdf"
     shell:
         """
-        python3 {params.plot_post} --betas {input.minibetas} --log {input.log} --samplesheet {input.patientInfo} --age_col {params.age_col} --sample_col {params.sample_col} --output {output}
+        python3 {params.plot_post:q} --betas {input.minibetas:q} --log {input.log:q} --tree {input.tree:q} --output {output:q}
         """

@@ -33,7 +33,8 @@ dependencies = [
   "argparse",
   "scipy", 
   "matplotlib",
-  "seaborn"
+  "seaborn",
+  "biopython"
 ]
 
 [project.urls]
