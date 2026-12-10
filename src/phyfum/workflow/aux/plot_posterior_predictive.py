@@ -13,6 +13,7 @@ from Bio.Nexus.Trees import TreeError
 from Bio.Phylo.BaseTree import Tree
 from Bio.Phylo.NewickIO import NewickError
 from matplotlib.backends.backend_pdf import PdfPages
+from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 from scipy.linalg import expm
 
@@ -385,19 +386,28 @@ def plot_pairs(observed, marginals, paired):
                 xy = observed[[sample_x, sample_y]].dropna()
                 ax.hexbin(
                     paired[sample_x], paired[sample_y], gridsize=18, extent=(0, 1, 0, 1),
-                    cmap="Reds", mincnt=1, linewidths=0,
+                    cmap="Reds", mincnt=1, linewidths=0, alpha=0.7,
                 )
-                ax.scatter(xy[sample_x], xy[sample_y], s=7, alpha=0.35, color=DATA_COLOR, rasterized=True)
-                if len(xy) > 2:
+                collection_count = len(ax.collections)
+                values = xy.to_numpy()
+                # A bivariate density estimate requires points spanning two dimensions.
+                if len(values) > 2 and np.linalg.matrix_rank(values - values[0]) == 2:
                     sns.kdeplot(
-                        data=xy, x=sample_x, y=sample_y, ax=ax, levels=4, thresh=0.1,
-                        color=DATA_COLOR, linewidths=1, warn_singular=False, clip=((0, 1), (0, 1)),
+                        data=xy, x=sample_x, y=sample_y, ax=ax, levels=(0.1, 0.5, 0.9),
+                        color=DATA_COLOR, linewidths=1.5, warn_singular=False, clip=((0, 1), (0, 1)),
+                    )
+                # Show individual values when the observed pair cannot support contours.
+                if not xy.empty and len(ax.collections) == collection_count:
+                    points = xy.drop_duplicates()
+                    ax.scatter(
+                        points[sample_x], points[sample_y], s=8, alpha=0.6,
+                        color=DATA_COLOR, linewidths=0, rasterized=True,
                     )
                 ax.set(xlim=(0, 1), ylim=(0, 1), yticks=(0, 0.5, 1), ylabel=sample_y if j == 0 else "")
             ax.set(xticks=(0, 0.5, 1), xlabel=sample_x if i == n_samples - 1 else "")
 
     handles = [
-        Patch(facecolor=DATA_COLOR, alpha=0.45, label="Data"),
+        Line2D([], [], color=DATA_COLOR, linewidth=1.5, label="Data"),
         Patch(facecolor=PREDICTIVE_COLOR, alpha=0.45, label="Posterior predictive"),
         Patch(facecolor=PREDICTIVE_COLOR, alpha=PREDICTIVE_BAND_ALPHA, label="95% predictive band"),
     ]
