@@ -10,7 +10,7 @@ The fixed-cell and integrated Snakemake rules pass their posterior `.trees` file
 
 Each beta histogram includes the pooled predictive density and a shaded pointwise 95% band. In each bin, the band runs from the 2.5th to the 97.5th percentile of the densities across simulated datasets. The diagonals of the pairwise page show the same histograms and bands.
 
-Off-diagonal panels show blue observed density contours over red predictive hexagons. Observed pairs appear as points when there are too few values for a density estimate or the data are singular.
+The upper triangle shows blue observed density contours over red predictive hexagons. When there are too few values for a density estimate or the data are singular, observed pairs appear as blue points in those panels. The lower triangle shows every complete observed pair, colored with viridis by its local point density.
 
 ## Standalone use
 

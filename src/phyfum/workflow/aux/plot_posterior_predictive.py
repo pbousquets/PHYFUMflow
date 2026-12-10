@@ -16,6 +16,7 @@ from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 from scipy.linalg import expm
+from scipy.ndimage import gaussian_filter
 
 
 POSTERIOR_COLUMNS = {
@@ -367,6 +368,21 @@ def plot_marginal(ax, observed, marginal):
     ax.set_xlim(0.0, 1.0)
 
 
+def plot_observed_scatter(ax, values):
+    if len(values) == 0:
+        return
+
+    # Estimate local point density on the beta grid and draw denser points on top.
+    n_bins = 40
+    x_bins, y_bins = np.minimum((values * n_bins).astype(int), n_bins - 1).T
+    counts = np.zeros((n_bins, n_bins))
+    np.add.at(counts, (x_bins, y_bins), 1)
+    density = gaussian_filter(counts, sigma=1)[x_bins, y_bins]
+    order = np.argsort(density, kind="stable")
+    x, y = values[order].T
+    ax.scatter(x, y, c=density[order], cmap="viridis", s=6, alpha=0.85, linewidths=0, rasterized=True)
+
+
 def plot_pairs(observed, marginals, paired):
     samples = observed.columns
     n_samples = len(samples)
@@ -375,34 +391,34 @@ def plot_pairs(observed, marginals, paired):
     for i, sample_y in enumerate(samples):
         for j, sample_x in enumerate(samples):
             ax = axes[i, j]
-            if j > i:
-                ax.remove()
-                continue
             if i == j:
                 plot_marginal(ax, observed[sample_x], marginals[sample_x])
                 ax.set_title(sample_x)
                 ax.set_yticks([])
             else:
                 xy = observed[[sample_x, sample_y]].dropna()
-                ax.hexbin(
-                    paired[sample_x], paired[sample_y], gridsize=18, extent=(0, 1, 0, 1),
-                    cmap="Reds", mincnt=1, linewidths=0, alpha=0.7,
-                )
-                collection_count = len(ax.collections)
                 values = xy.to_numpy()
-                # A bivariate density estimate requires points spanning two dimensions.
-                if len(values) > 2 and np.linalg.matrix_rank(values - values[0]) == 2:
-                    sns.kdeplot(
-                        data=xy, x=sample_x, y=sample_y, ax=ax, levels=(0.1, 0.5, 0.9),
-                        color=DATA_COLOR, linewidths=1.5, warn_singular=False, clip=((0, 1), (0, 1)),
+                if j < i:
+                    plot_observed_scatter(ax, values)
+                else:
+                    ax.hexbin(
+                        paired[sample_x], paired[sample_y], gridsize=18, extent=(0, 1, 0, 1),
+                        cmap="Reds", mincnt=1, linewidths=0, alpha=0.7,
                     )
-                # Show individual values when the observed pair cannot support contours.
-                if not xy.empty and len(ax.collections) == collection_count:
-                    points = xy.drop_duplicates()
-                    ax.scatter(
-                        points[sample_x], points[sample_y], s=8, alpha=0.6,
-                        color=DATA_COLOR, linewidths=0, rasterized=True,
-                    )
+                    collection_count = len(ax.collections)
+                    # A bivariate density estimate requires points spanning two dimensions.
+                    if len(values) > 2 and np.linalg.matrix_rank(values - values[0]) == 2:
+                        sns.kdeplot(
+                            data=xy, x=sample_x, y=sample_y, ax=ax, levels=(0.1, 0.5, 0.9),
+                            color=DATA_COLOR, linewidths=1.5, warn_singular=False, clip=((0, 1), (0, 1)),
+                        )
+                    # Show individual values when the observed pair cannot support contours.
+                    if not xy.empty and len(ax.collections) == collection_count:
+                        points = xy.drop_duplicates()
+                        ax.scatter(
+                            points[sample_x], points[sample_y], s=8, alpha=0.6,
+                            color=DATA_COLOR, linewidths=0, rasterized=True,
+                        )
                 ax.set(xlim=(0, 1), ylim=(0, 1), yticks=(0, 0.5, 1), ylabel=sample_y if j == 0 else "")
             ax.set(xticks=(0, 0.5, 1), xlabel=sample_x if i == n_samples - 1 else "")
 
