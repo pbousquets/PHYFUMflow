@@ -18,6 +18,8 @@ python3 src/phyfum/workflow/aux/plot_posterior_predictive.py \
 
 The plotter uses the `.trees` file with the same basename as the log by default. Pass `--trees` for a different BEAST NEXUS trace, or use `--tree consensus.tree` to fix the topology and branch lengths across draws using a single rooted NEXUS or Newick tree.
 
+The plotter creates any missing parent directories for `--output`.
+
 Beta CSV columns identify samples and the first column identifies loci. The input beta values are on the 0–1 scale. Pass `--burnin N` to discard the first `N` log rows before matching. The plotter joins the log's `state` column to BEAST `STATE_<number>` tree labels and simulates the shared states in log order. This also handles traces sampled at different intervals. Duplicate state IDs or an empty intersection cause an error.
 
 Use `--origin-frequencies` followed by space-separated values or a single comma-separated vector. With `founder.duration`, supply three values in unmethylated, hemimethylated, and fully methylated order. For regular PHYFUM with `S` stem cells, supply `(S+1)(S+2)/2` values in PHYFUM state order. The number of fully methylated cells increases in the outer loop and the number of hemimethylated cells increases within each group. For example, two cells give six states, so the default is `0.5 0 0 0 0 0.5`. A custom niche vector requires one stem-cell count across the retained draws. The default applies to each draw's own state space when stem-cell counts vary.

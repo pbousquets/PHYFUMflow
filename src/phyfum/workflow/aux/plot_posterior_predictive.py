@@ -488,6 +488,7 @@ def main(betas, log, trees_file, tree_file, output, burnin, seed, luca_branch, o
     rng = np.random.default_rng(seed)
     counts, paired = simulate_posterior(trees, posterior, samples, len(observed), rng)
 
+    Path(output).parent.mkdir(parents=True, exist_ok=True)
     with PdfPages(output) as pdf:
         for sample in samples:
             fig, ax = plt.subplots()
