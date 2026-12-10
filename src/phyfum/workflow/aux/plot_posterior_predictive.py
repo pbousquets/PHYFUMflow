@@ -30,6 +30,7 @@ FOUNDER_RATE_COLUMNS = {"founder_mu": "mu", "founder_gamma": "gamma", "founder_n
 BETA_BINS = np.linspace(0.0, 1.0, 101)
 DATA_COLOR = "tab:blue"
 PREDICTIVE_COLOR = "tab:red"
+PREDICTIVE_BAND_ALPHA = 0.2
 
 
 def generate_state_var(stem_cells):
@@ -316,11 +317,14 @@ def simulate_posterior(tree, posterior, samples, n_loci, rng):
     if len(trees) != len(posterior):
         raise ValueError("Expected one tree per posterior draw")
 
-    # Keep all draws in the marginal histograms. For pair plots, retain a
+    # Keep one histogram per draw for each tip. For pair plots, retain a
     # shared subsample of draw/locus positions across tips to bound memory use.
     positions = np.sort(rng.choice(len(posterior) * n_loci, size=min(len(posterior), 10) * n_loci, replace=False))
     offsets = np.searchsorted(positions, np.arange(len(posterior) + 1) * n_loci)
-    counts = {sample: np.zeros(len(BETA_BINS) - 1, dtype=np.int64) for sample in samples}
+    counts_by_draw = {
+        sample: np.empty((len(posterior), len(BETA_BINS) - 1), dtype=np.min_scalar_type(n_loci))
+        for sample in samples
+    }
     paired = {sample: np.empty(len(positions)) for sample in samples}
 
     for index, (draw, draw_tree) in enumerate(zip(posterior.itertuples(index=False), trees)):
@@ -328,26 +332,41 @@ def simulate_posterior(tree, posterior, samples, n_loci, rng):
         selected = slice(offsets[index], offsets[index + 1])
         loci = positions[selected] % n_loci
         for sample in samples:
-            counts[sample] += np.histogram(predicted[sample], bins=BETA_BINS)[0]
+            counts_by_draw[sample][index] = np.histogram(predicted[sample], bins=BETA_BINS)[0]
             paired[sample][selected] = predicted[sample][loci]
 
-    return counts, paired
+    return counts_by_draw, paired
 
 
-def plot_marginal(ax, observed, predictive_counts):
+def summarize_marginal(counts_by_draw):
+    """Calculate the pooled density and the pointwise band across datasets."""
+    widths = np.diff(BETA_BINS)
+    totals = counts_by_draw.sum(axis=1, keepdims=True)
+    densities = counts_by_draw / (totals * widths)
+    lower, upper = np.percentile(densities, [2.5, 97.5], axis=0)
+    pooled = counts_by_draw.sum(axis=0) / (totals.sum() * widths)
+    return pooled, lower, upper
+
+
+def plot_marginal(ax, observed, marginal):
     observed = observed.dropna()
     if not observed.empty:
         ax.hist(observed, bins=BETA_BINS, density=True, color=DATA_COLOR, alpha=0.45, label="Data")
-    widths = np.diff(BETA_BINS)
-    density = predictive_counts / (predictive_counts.sum() * widths)
+    pooled, lower, upper = marginal
     ax.bar(
-        BETA_BINS[:-1], density, width=widths, align="edge", color=PREDICTIVE_COLOR,
+        BETA_BINS[:-1], pooled, width=np.diff(BETA_BINS), align="edge", color=PREDICTIVE_COLOR,
         alpha=0.45, linewidth=0, label="Posterior predictive",
+    )
+    # Extend the last pair of bounds to the final bin edge for a step-shaped band.
+    ax.fill_between(
+        BETA_BINS, np.append(lower, lower[-1]), np.append(upper, upper[-1]), step="post",
+        color=PREDICTIVE_COLOR, alpha=PREDICTIVE_BAND_ALPHA, linewidth=0, zorder=0.5,
+        label="95% predictive band",
     )
     ax.set_xlim(0.0, 1.0)
 
 
-def plot_pairs(observed, counts, paired):
+def plot_pairs(observed, marginals, paired):
     samples = observed.columns
     n_samples = len(samples)
     fig, axes = plt.subplots(n_samples, n_samples, figsize=(2.1 * n_samples, 2.1 * n_samples))
@@ -359,7 +378,7 @@ def plot_pairs(observed, counts, paired):
                 ax.remove()
                 continue
             if i == j:
-                plot_marginal(ax, observed[sample_x], counts[sample_x])
+                plot_marginal(ax, observed[sample_x], marginals[sample_x])
                 ax.set_title(sample_x)
                 ax.set_yticks([])
             else:
@@ -380,8 +399,9 @@ def plot_pairs(observed, counts, paired):
     handles = [
         Patch(facecolor=DATA_COLOR, alpha=0.45, label="Data"),
         Patch(facecolor=PREDICTIVE_COLOR, alpha=0.45, label="Posterior predictive"),
+        Patch(facecolor=PREDICTIVE_COLOR, alpha=PREDICTIVE_BAND_ALPHA, label="95% predictive band"),
     ]
-    fig.legend(handles=handles, loc="upper center", ncol=2, frameon=False)
+    fig.legend(handles=handles, loc="upper center", ncol=3, fontsize=8, frameon=False)
     sns.despine(fig=fig)
     fig.tight_layout(rect=(0, 0, 1, 0.92))
     return fig
@@ -486,13 +506,15 @@ def main(betas, log, trees_file, tree_file, output, burnin, seed, luca_branch, o
 
     click.echo(f"Simulating {len(posterior)} draws for {len(observed)} loci across {len(samples)} matched samples.")
     rng = np.random.default_rng(seed)
-    counts, paired = simulate_posterior(trees, posterior, samples, len(observed), rng)
+    counts_by_draw, paired = simulate_posterior(trees, posterior, samples, len(observed), rng)
+    marginals = {sample: summarize_marginal(counts) for sample, counts in counts_by_draw.items()}
+    del counts_by_draw
 
     Path(output).parent.mkdir(parents=True, exist_ok=True)
     with PdfPages(output) as pdf:
         for sample in samples:
             fig, ax = plt.subplots()
-            plot_marginal(ax, observed[sample], counts[sample])
+            plot_marginal(ax, observed[sample], marginals[sample])
             ax.set(xlabel="Fraction methylated (beta)", ylabel="Probability density", title=sample)
             ax.legend()
             sns.despine(fig=fig)
@@ -501,7 +523,7 @@ def main(betas, log, trees_file, tree_file, output, burnin, seed, luca_branch, o
             plt.close(fig)
 
         if len(samples) > 1:
-            fig = plot_pairs(observed, counts, paired)
+            fig = plot_pairs(observed, marginals, paired)
             pdf.savefig(fig)
             plt.close(fig)
 

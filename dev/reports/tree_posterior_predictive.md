@@ -8,6 +8,8 @@ The LCA-to-MRCA stem and the descendant branches use the niche generator and the
 
 The fixed-cell and integrated Snakemake rules pass their posterior `.trees` files with the corresponding logs. This carries uncertainty in tree topology and branch lengths into the predictions. The PDF shows observed and predicted beta histograms for each matched sample, plus a pairwise page when at least two samples are available. Each predictive pair uses the same posterior draw, tree, and CpG locus for both tips.
 
+Each beta histogram includes the pooled predictive density and a shaded pointwise 95% band. In each bin, the band runs from the 2.5th to the 97.5th percentile of the densities across simulated datasets. The diagonals of the pairwise page show the same histograms and bands.
+
 ## Standalone use
 
 ```sh

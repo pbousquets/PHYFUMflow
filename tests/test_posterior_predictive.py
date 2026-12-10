@@ -28,6 +28,17 @@ def read_draws(rows, **options):
 
 
 class TestTreePredictive(TestCase):
+    def test_predictive_band_uses_per_dataset_bin_densities(self):
+        counts = np.zeros((3, len(predictive.BETA_BINS) - 1), dtype=int)
+        counts[:, :2] = [[8, 2], [0, 10], [4, 16]]
+
+        pooled, lower, upper = predictive.summarize_marginal(counts)
+
+        np.testing.assert_allclose(pooled[:2], [30, 70])
+        np.testing.assert_allclose(lower[:2], [1, 23])
+        np.testing.assert_allclose(upper[:2], [77, 99])
+        np.testing.assert_array_equal([pooled[2:], lower[2:], upper[2:]], 0)
+
     def test_sampled_trees_match_draws_by_state_after_burnin(self):
         base = {**POSTERIOR_ROW, "flipflop.lambda": 0.0, "flipflop.gamma": 0.0}
         table = pd.DataFrame([
@@ -53,7 +64,8 @@ class TestTreePredictive(TestCase):
         self.assertEqual([tip.name for tip in trees[0].get_terminals()], ["sample A", "B"])
         draws = predictive.prepare_draws(matched, None, None, origin_frequencies=(1,) + (0,) * 9)
         n_loci = 5_000
-        _, paired = predictive.simulate_posterior(trees, draws, ["sample A"], n_loci, np.random.default_rng(22))
+        counts, paired = predictive.simulate_posterior(trees, draws, ["sample A"], n_loci, np.random.default_rng(22))
+        np.testing.assert_array_equal(counts["sample A"].sum(axis=1), [n_loci, n_loci])
 
         # With only methylation from state U, each allele methylates at rate mu.
         # The two trees contribute one and three years, including their root branches.
