@@ -197,6 +197,31 @@ class TestTreePredictive(TestCase):
         np.testing.assert_array_equal(states, np.digitize(simulated["b"], [0.3, 0.7]))
         np.testing.assert_allclose(np.bincount(states, minlength=3) / states.size, expected, atol=0.02)
 
+    def test_force_no_origin_evolves_the_niche_over_both_stem_intervals(self):
+        tree = Phylo.read(StringIO("(a:0,b:0):3;"), "newick")
+        row = {
+            **POSTERIOR_ROW, "founder.duration": 2.0, "clock.rate": 2.0,
+            "flipflop.lambda": 0.0, "flipflop.mu": 0.0, "flipflop.gamma": 0.0, "flipflop.nu": 0.25,
+        }
+        for logged_stem, override, stem_length in (
+            ({"lca.branch": 1.0}, None, 1.0),
+            ({}, None, 3.0),
+            ({"lca.branch": 1.0}, 0.0, 0.0),
+        ):
+            with self.subTest(logged_stem=logged_stem, override=override):
+                draws = predictive.prepare_draws(
+                    pd.DataFrame([{**row, **logged_stem}]), None, override, force_no_origin=True,
+                    origin_frequencies=(0, 0, 0, 1, 0, 0, 0, 0, 0, 0),
+                    founder_rates=("unused",) * 4,
+                )
+                draw = next(draws.itertuples(index=False))
+                simulated = predictive.simulate_tree(tree, draw, 8_000, np.random.default_rng(42))["a"]
+
+                # Each initially hemimethylated cell reaches full methylation at rate nu.
+                elapsed = 2.0 * (2.0 + stem_length)
+                expected_fraction = 1 - 0.5 * np.exp(-0.25 * elapsed)
+                self.assertAlmostEqual(simulated.mean(), 0.1 + 0.8 * expected_fraction, delta=0.008)
+
     def test_predictive_pairs_share_locus_states_on_the_tree(self):
         tree = Phylo.read(StringIO("((a:0,b:0):2,c:0);"), "newick")
         draws = pd.DataFrame(

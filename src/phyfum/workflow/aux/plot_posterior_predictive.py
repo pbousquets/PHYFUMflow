@@ -114,16 +114,17 @@ def simulate_tree(tree, draw, n_loci, rng):
 
     if hasattr(draw, "founder_duration"):
         # Clonal expansion copies the founder's diploid state into all S niche cells.
-        lca_states = rng.choice(
+        ancestral_states = rng.choice(
             [0, stem_cells, len(state_var) - 1], size=n_loci, p=founder_state_probabilities(draw),
         )
     elif hasattr(draw, "origin_frequencies"):
-        lca_states = rng.choice(len(state_var), size=n_loci, p=draw.origin_frequencies)
+        ancestral_states = rng.choice(len(state_var), size=n_loci, p=draw.origin_frequencies)
     else:
         # The default gives equal probability to fully unmethylated and fully methylated niches.
-        lca_states = rng.integers(0, 2, size=n_loci) * (len(state_var) - 1)
+        ancestral_states = rng.integers(0, 2, size=n_loci) * (len(state_var) - 1)
     stem_length = getattr(draw, "stem_length", tree.root.branch_length or 0.0)
-    states_at = {tree.root: evolve(lca_states, stem_length)}
+    stem_length += getattr(draw, "origin_to_lca_length", 0.0)
+    states_at = {tree.root: evolve(ancestral_states, stem_length)}
     predicted = {}
 
     # Sibling branches inherit the same per-locus states, then evolve independently.
@@ -254,14 +255,20 @@ def read_posterior_log(log_file, burnin):
     return posterior
 
 
-def read_posterior(log_file, burnin, tree_stem_length, luca_branch, *, origin_frequencies=None, founder_rates=None):
+def read_posterior(
+    log_file, burnin, tree_stem_length, luca_branch, *,
+    origin_frequencies=None, founder_rates=None, force_no_origin=False,
+):
     return prepare_draws(
         read_posterior_log(log_file, burnin), tree_stem_length, luca_branch,
-        origin_frequencies=origin_frequencies, founder_rates=founder_rates,
+        origin_frequencies=origin_frequencies, founder_rates=founder_rates, force_no_origin=force_no_origin,
     )
 
 
-def prepare_draws(posterior, tree_stem_length, luca_branch, *, origin_frequencies=None, founder_rates=None):
+def prepare_draws(
+    posterior, tree_stem_length, luca_branch, *,
+    origin_frequencies=None, founder_rates=None, force_no_origin=False,
+):
     missing = POSTERIOR_COLUMNS.keys() - set(posterior.columns)
     if missing:
         raise ValueError(f"Missing posterior columns {', '.join(sorted(missing))}")
@@ -277,8 +284,9 @@ def prepare_draws(posterior, tree_stem_length, luca_branch, *, origin_frequencie
         nonnegative_columns.append("stem_length")
     draws["clock_rate"] = posterior.get("clock.rate", 1.0)
 
-    has_founder = "founder.duration" in posterior.columns
-    if has_founder:
+    has_founder_duration = "founder.duration" in posterior.columns
+    use_founder = has_founder_duration and not force_no_origin
+    if use_founder:
         draws["founder_duration"] = posterior["founder.duration"]
         nonnegative_columns.extend(["founder_duration", *FOUNDER_RATE_COLUMNS])
         if founder_rates is None:
@@ -287,8 +295,12 @@ def prepare_draws(posterior, tree_stem_length, luca_branch, *, origin_frequencie
         else:
             for column, source in zip(FOUNDER_RATE_COLUMNS, founder_rates):
                 draws[column] = posterior_value(posterior, source)
-    elif "lca.fraction" in posterior.columns or founder_rates is not None:
-        raise ValueError("A posterior log with founder.duration is required for the origin-to-LCA model")
+    elif has_founder_duration:
+        # This interval is part of the niche stem when using the regular model.
+        draws["origin_to_lca_length"] = posterior["founder.duration"]
+        nonnegative_columns.append("origin_to_lca_length")
+    elif "lca.fraction" in posterior.columns or (founder_rates is not None and not force_no_origin):
+        raise ValueError("A posterior log with founder.duration is required for neoplasm timing")
     draws = draws.astype(float)
 
     if not np.isfinite(draws.to_numpy()).all():
@@ -301,7 +313,7 @@ def prepare_draws(posterior, tree_stem_length, luca_branch, *, origin_frequencie
     if ((offsets <= 0) | (offsets >= 1)).any().any() or (draws.kappa <= 0).any():
         raise ValueError("Beta error model offsets must lie in (0, 1) and kappa must be positive")
 
-    if has_founder:
+    if use_founder:
         sources = (0.5, 0.0, 0.5) if origin_frequencies is None else origin_frequencies
         draws["origin_frequencies"] = list(read_origin_frequencies(posterior, sources, state_count=3))
     elif origin_frequencies is not None:
@@ -491,10 +503,17 @@ class PredictiveCommand(click.Command):
     "--founder-rates", nargs=4, metavar="MU GAMMA NU ZETA",
     help="Founder rates as numbers or log columns. Defaults to sharing the corresponding niche rates.",
 )
-def main(betas, log, trees_file, tree_file, output, burnin, seed, luca_branch, origin_frequencies, founder_rates):
+@click.option(
+    "--force-no-origin", is_flag=True,
+    help="Use the PHYFUM niche model over the full origin-to-MRCA stem, including the logged founder duration.",
+)
+def main(
+    betas, log, trees_file, tree_file, output, burnin, seed, luca_branch, origin_frequencies, founder_rates,
+    force_no_origin,
+):
     """Plot posterior predictives under the three- or five-rate PHYFUM model.
 
-    A log with founder.duration enables the separate origin-to-LCA phase.
+    A log with founder.duration enables the separate origin-to-LCA phase by default.
     """
     if tree_file is not None and trees_file is not None:
         raise click.UsageError("Supply either --trees for posterior trees or --tree for a single tree.")
@@ -504,7 +523,11 @@ def main(betas, log, trees_file, tree_file, output, burnin, seed, luca_branch, o
             raise click.UsageError(f"No tree trace at {trees_file}. Supply --trees or --tree.")
     if len(origin_frequencies) == 1 and "," in origin_frequencies[0]:
         origin_frequencies = tuple(value.strip() for value in origin_frequencies[0].split(","))
-    options = {"origin_frequencies": origin_frequencies or None, "founder_rates": founder_rates}
+    options = {
+        "origin_frequencies": origin_frequencies or None,
+        "founder_rates": founder_rates,
+        "force_no_origin": force_no_origin,
+    }
 
     try:
         if tree_file is not None:
