@@ -6,6 +6,7 @@ from unittest import TestCase
 import numpy as np
 import pandas as pd
 from Bio import Phylo
+from click.testing import CliRunner
 
 from src.phyfum.workflow.aux import plot_posterior_predictive as predictive
 
@@ -98,6 +99,61 @@ class TestTreePredictive(TestCase):
             )
             tree = predictive.read_tree(tree_file)
         self.assertEqual([tip.name for tip in tree.get_terminals()], ["sample A; side, 2 A6-3", "A6-2"])
+
+    def test_cli_rejects_missing_and_extra_samples(self):
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            log_file = folder / "posterior.log"
+            pd.DataFrame([POSTERIOR_ROW]).to_csv(log_file, sep="\t", index=False)
+            log_file.with_suffix(".trees").write_text("#NEXUS\nBegin trees; tree STATE_0 = [&R] (a:0,b:0); End;\n")
+            consensus = folder / "consensus.tree"
+            consensus.write_text("(a:0,b:0);\n")
+            betas = folder / "betas.csv"
+            output = folder / "predictive.pdf"
+            runner = CliRunner()
+
+            for tree_options in ([], ["--tree", str(consensus)]):
+                for columns, missing_in_csv, missing_in_tree in (
+                    (["a"], ["b"], []),
+                    (["extra", "a", "b"], [], ["extra"]),
+                    (["a", "extra"], ["b"], ["extra"]),
+                ):
+                    with self.subTest(tree_options=tree_options, columns=columns):
+                        pd.DataFrame([[0.5] * len(columns)], columns=columns).to_csv(betas, index=False)
+                        result = runner.invoke(predictive.main, [
+                            "--betas", str(betas), "--log", str(log_file), "--output", str(output),
+                            *tree_options,
+                        ])
+                        self.assertEqual(result.exit_code, 1, result.output)
+                        self.assertIn(f"Tree tips missing from the beta CSV = {missing_in_csv}", result.output)
+                        self.assertIn(f"Beta CSV samples missing from the tree = {missing_in_tree}", result.output)
+                        self.assertFalse(output.exists())
+
+    def test_cli_reads_all_samples_with_or_without_a_locus_column(self):
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            betas = folder / "betas.csv"
+            log_file = folder / "posterior.log"
+            pd.DataFrame([POSTERIOR_ROW]).to_csv(log_file, sep="\t", index=False)
+            tree_file = folder / "consensus.tree"
+            tree_file.write_text("(A14:0,A15:0);\n")
+            runner = CliRunner()
+
+            for name, csv, options in (
+                ("sample-only", "A14,A15\n0.2,0.8\n", []),
+                ("blank-header", ",A14,A15\nsite,0.2,0.8\n", []),
+                ("named-header", "locus,A14,A15\nsite,0.2,0.8\n", ["--stripRownames"]),
+            ):
+                with self.subTest(name=name):
+                    betas.write_text(csv)
+                    output = folder / f"{name}.pdf"
+                    result = runner.invoke(predictive.main, [
+                        "--betas", str(betas), "--log", str(log_file), "--tree", str(tree_file),
+                        "--output", str(output), "--seed", "2020", *options,
+                    ])
+                    self.assertEqual(result.exit_code, 0, result.output)
+                    self.assertIn("across 2 matched samples", result.output)
+                    self.assertTrue(output.is_file())
 
     def test_rate_matrix_matches_original_phyfum(self):
         # Unnormalized two-cell generator from PHYFUM's TestFlipFlopModel.

@@ -491,6 +491,7 @@ class PredictiveCommand(click.Command):
 
 @click.command(cls=PredictiveCommand)
 @click.option("--betas", required=True, type=click.Path(exists=True, dir_okay=False), help="Observed beta CSV.")
+@click.option("--stripRownames", "strip_rownames", is_flag=True, help="Read the first CSV column as locus IDs.")
 @click.option("--log", required=True, type=click.Path(exists=True, dir_okay=False), help="PHYFUM posterior log.")
 @click.option(
     "--trees", "trees_file", type=click.Path(exists=True, dir_okay=False),
@@ -526,8 +527,8 @@ class PredictiveCommand(click.Command):
     help="Use the PHYFUM niche model over the full origin-to-MRCA stem, including the logged founder duration.",
 )
 def main(
-    betas, log, trees_file, tree_file, output, burnin, seed, luca_branch, origin_frequencies, founder_rates,
-    force_no_origin,
+    betas, strip_rownames, log, trees_file, tree_file, output, burnin, seed, luca_branch,
+    origin_frequencies, founder_rates, force_no_origin,
 ):
     """Plot posterior predictives under the three- or five-rate PHYFUM model.
 
@@ -558,14 +559,25 @@ def main(
             first_tree = trees[0]
             posterior = prepare_draws(matched, None, luca_branch, **options)
             click.echo(f"Validated {len(trace)} log states against the trees in file order.")
-        data = pd.read_csv(betas, index_col=0)
+        header = pd.read_csv(betas, header=None, nrows=1, dtype=str, keep_default_na=False).iloc[0].tolist()
+        # A blank first header marks row names. Older exports begin directly with sample columns.
+        has_rownames = strip_rownames or header[0] == ""
+        data = pd.read_csv(betas, index_col=0 if has_rownames else None)
+        samples = header[1:] if has_rownames else header
         tip_names = {tip.name for tip in first_tree.get_terminals()}
-        samples = [sample for sample in data.columns if sample in tip_names]
-        if not samples:
-            raise ValueError("No beta CSV columns match tree tips")
+        sample_names = set(samples)
+        if len(sample_names) != len(samples):
+            raise ValueError("Beta CSV sample names must be unique")
+        if tip_names != sample_names:
+            raise ValueError(
+                "Beta CSV sample names must match tree tips exactly.\n"
+                f"Tree tips missing from the beta CSV = {sorted(tip_names - sample_names)}\n"
+                f"Beta CSV samples missing from the tree = {sorted(sample_names - tip_names)}"
+            )
         if data.empty:
             raise ValueError("The beta CSV contains no loci")
-        observed = data[samples].astype(float)
+        data.columns = samples
+        observed = data.astype(float)
         if ((observed < 0) | (observed > 1)).any().any():
             raise ValueError("Observed beta values must lie in [0, 1]")
     except ValueError as error:

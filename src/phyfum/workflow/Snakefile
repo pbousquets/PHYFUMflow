@@ -369,7 +369,7 @@ rule plot_posterior:
         "results/{patient}/{stemcell}cells/{patient}.posterior.pdf"
     shell:
         """
-        python3 {params.plot_post:q} --betas {input.minibetas:q} --log {input.log:q} --trees {input.trees:q} --output {output:q}
+        python3 {params.plot_post:q} --betas {input.minibetas:q} --stripRownames --log {input.log:q} --trees {input.trees:q} --output {output:q}
         """
 
 rule model_selection:
@@ -425,5 +425,5 @@ rule plot_posterior_integration:
         "results/{patient}/integrated_solution/{patient}.posterior.pdf"
     shell:
         """
-        python3 {params.plot_post:q} --betas {input.minibetas:q} --log {input.log:q} --trees {input.trees:q} --output {output:q}
+        python3 {params.plot_post:q} --betas {input.minibetas:q} --stripRownames --log {input.log:q} --trees {input.trees:q} --output {output:q}
         """
