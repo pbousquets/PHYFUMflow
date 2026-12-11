@@ -1,5 +1,6 @@
 import re
 from decimal import Decimal, InvalidOperation
+from io import StringIO
 from pathlib import Path
 
 import click
@@ -8,7 +9,7 @@ import numpy as np
 import pandas as pd
 import seaborn as sns
 from Bio import Phylo
-from Bio.Nexus.Nexus import NexusError
+from Bio.Nexus.Nexus import NexusError, safename
 from Bio.Nexus.Trees import TreeError
 from Bio.Phylo.BaseTree import Tree
 from Bio.Phylo.NewickIO import NewickError
@@ -33,6 +34,14 @@ BETA_BINS = np.linspace(0.0, 1.0, 101)
 DATA_COLOR = "tab:blue"
 PREDICTIVE_COLOR = "tab:red"
 PREDICTIVE_BAND_ALPHA = 0.2
+NEXUS_QUOTED_OR_COMMENT = r"""'(?:''|[^'])*'|"(?:""|[^"])*"|\[[^\]]*\]"""
+NEXUS_TRANSLATE = re.compile(
+    rf"""(^[ \t]*translate\b|(?<=;)\s*translate\b)((?:{NEXUS_QUOTED_OR_COMMENT}|[^;'"\[])*);""",
+    re.IGNORECASE | re.MULTILINE,
+)
+NEXUS_TRANSLATION_LABEL = re.compile(
+    rf"""{NEXUS_QUOTED_OR_COMMENT}|((?:^|,)\s*[0-9]+\s+)([^\s,;'"\[\]]+)""",
+)
 
 
 def generate_state_var(stem_cells):
@@ -137,6 +146,20 @@ def simulate_tree(tree, draw, n_loci, rng):
     return predicted
 
 
+def nexus_input(handle):
+    """Quote bare labels in TRANSLATE tables before passing them to Biopython."""
+    def quote_label(match):
+        prefix, label = match.groups()
+        return match[0] if label is None else prefix + safename(label)
+
+    def quote_translate(match):
+        command, entries = match.groups()
+        return command + NEXUS_TRANSLATION_LABEL.sub(quote_label, entries) + ";"
+
+    # Some APE outputs leave hyphenated names bare. Repair the translation table in memory.
+    return StringIO(NEXUS_TRANSLATE.sub(quote_translate, handle.read()))
+
+
 def read_tree(tree_file):
     """Read a single rooted NEXUS or Newick tree with branch lengths in years."""
     with open(tree_file, encoding="utf-8-sig") as handle:
@@ -144,7 +167,8 @@ def read_tree(tree_file):
         tree_format = "nexus" if header.upper().startswith("#NEXUS") else "newick"
         handle.seek(0)
         try:
-            tree = Phylo.read(handle, tree_format)
+            source = nexus_input(handle) if tree_format == "nexus" else handle
+            tree = Phylo.read(source, tree_format)
         except (NexusError, TreeError, NewickError) as error:
             raise ValueError(f"Could not read tree {tree_file}. {error}") from error
 
@@ -184,43 +208,37 @@ def log_state(value):
     return state
 
 
-def match_posterior_trees(posterior, trees_file):
-    """Return the shared parameter draws and trees in log order."""
+def match_posterior_trees(posterior, trees_file, *, burnin=0):
+    """Validate state IDs in file order, then discard the same initial draws from both inputs."""
     if posterior.index.name != "state":
         raise ValueError("The first column of the BEAST posterior log must be state")
-    states = [log_state(value) for value in posterior.index]
-    retained_states = set(states)
-    if len(retained_states) != len(states):
-        raise ValueError("Duplicate BEAST states in the retained posterior log")
-
-    matched_trees = {}
-    seen_states = set()
-    tip_names = None
+    retained_draws = posterior.iloc[burnin:]
+    if len(retained_draws) == 0:
+        raise ValueError("No posterior samples remain after burn-in")
     with open(trees_file, encoding="utf-8-sig") as handle:
         try:
-            for tree in Phylo.parse(handle, "nexus"):
-                match = re.fullmatch(r"STATE_([0-9]+)", tree.name or "", flags=re.IGNORECASE)
-                if match is None:
-                    raise ValueError(f"Expected a BEAST tree name of the form STATE_<number>, got {tree.name!r}")
-                state = int(match[1])
-                if state in seen_states:
-                    raise ValueError(f"Duplicate BEAST state {state} in posterior tree file")
-                seen_states.add(state)
-                if state not in retained_states:
-                    continue
-                current_tips = prepare_tree(tree, "nexus")
-                if tip_names is None:
-                    tip_names = current_tips
-                elif current_tips != tip_names:
-                    raise ValueError(f"Posterior tree {tree.name} has a different set of tip names")
-                matched_trees[state] = tree
+            trees = list(Phylo.parse(nexus_input(handle), "nexus"))
         except (NexusError, TreeError, NewickError) as error:
             raise ValueError(f"Could not read posterior trees from {trees_file}. {error}") from error
 
-    if not matched_trees:
-        raise ValueError("No BEAST states match between the retained posterior log and tree file")
-    rows = [row for row, state in enumerate(states) if state in matched_trees]
-    return posterior.iloc[rows], [matched_trees[states[row]] for row in rows]
+    if len(posterior) != len(trees):
+        raise ValueError(f"Posterior log row count ({len(posterior)}) differs from tree count ({len(trees)})")
+    for row, (state, tree) in enumerate(zip(posterior.index, trees), start=1):
+        match = re.fullmatch(r"STATE_([0-9]+)", tree.name or "", flags=re.IGNORECASE)
+        if match is None:
+            raise ValueError(f"Expected a BEAST tree name of the form STATE_<number> at row {row}, got {tree.name!r}")
+        if log_state(state) != int(match[1]):
+            raise ValueError(f"BEAST state mismatch at row {row}. Log has {state!r}, tree has {tree.name!r}")
+
+    retained_trees = trees[burnin:]
+    tip_names = None
+    for tree in retained_trees:
+        current_tips = prepare_tree(tree, "nexus")
+        if tip_names is None:
+            tip_names = current_tips
+        elif current_tips != tip_names:
+            raise ValueError(f"Posterior tree {tree.name} has a different set of tip names")
+    return retained_draws, retained_trees
 
 
 def posterior_value(posterior, source):
@@ -485,7 +503,7 @@ class PredictiveCommand(click.Command):
 @click.option("--output", required=True, type=click.Path(dir_okay=False), help="Output PDF.")
 @click.option(
     "--burnin", default=0, show_default=True, type=click.IntRange(min=0),
-    help="Number of rows to discard from the start of the log.",
+    help="Number of initial draws to discard. Applies to both files when using a tree trace.",
 )
 @click.option("--seed", type=click.IntRange(min=0), help="Random seed for reproducible simulations.")
 @click.option(
@@ -535,11 +553,11 @@ def main(
             trees = first_tree
             posterior = read_posterior(log, burnin, first_tree.root.branch_length, luca_branch, **options)
         else:
-            trace = read_posterior_log(log, burnin)
-            matched, trees = match_posterior_trees(trace, trees_file)
+            trace = read_posterior_log(log, 0)
+            matched, trees = match_posterior_trees(trace, trees_file, burnin=burnin)
             first_tree = trees[0]
             posterior = prepare_draws(matched, None, luca_branch, **options)
-            click.echo(f"Matched trees for {len(matched)} of {len(trace)} retained BEAST log states.")
+            click.echo(f"Validated {len(trace)} log states against the trees in file order.")
         data = pd.read_csv(betas, index_col=0)
         tip_names = {tip.name for tip in first_tree.get_terminals()}
         samples = [sample for sample in data.columns if sample in tip_names]

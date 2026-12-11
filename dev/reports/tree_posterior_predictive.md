@@ -26,7 +26,7 @@ The plotter uses the `.trees` file with the same basename as the log by default.
 
 The plotter creates any missing parent directories for `--output`.
 
-Beta CSV columns identify samples and the first column identifies loci. The input beta values are on the 0–1 scale. Pass `--burnin N` to discard the first `N` log rows before matching. The plotter joins the log's `state` column to BEAST `STATE_<number>` tree labels and simulates the shared states in log order. This also handles traces sampled at different intervals. Duplicate state IDs or an empty intersection cause an error.
+Beta CSV columns identify samples and the first column identifies loci. The input beta values are on the 0–1 scale. Posterior trees and log rows are paired in file order. The plotter checks that the files contain the same number of draws and that each log `state` matches the BEAST `STATE_<number>` label at the same position. State IDs may repeat. Pass `--burnin N` to discard the first `N` paired draws after validation. The tree reader also accepts bare labels such as `A6-2` in NEXUS `TRANSLATE` tables.
 
 Use `--origin-frequencies` followed by space-separated values or a single comma-separated vector. When simulating the founder phase, supply three values in unmethylated, hemimethylated, and fully methylated order. For regular PHYFUM and `--force-no-origin` with `S` stem cells, supply `(S+1)(S+2)/2` values in PHYFUM state order. The number of fully methylated cells increases in the outer loop and the number of hemimethylated cells increases within each group. For example, two cells give six states, so the default is `0.5 0 0 0 0 0.5`. A custom niche vector requires one stem-cell count across the retained draws. The default applies to each draw's own state space when stem-cell counts vary.
 
@@ -38,4 +38,4 @@ The regression tests compare the three- and five-rate generators with the Java t
 
 Custom origin vectors were verified through the CLI for both tree models. The regression tests cover vector lengths, probability validation, PHYFUM state order, and draws with different stem-cell counts.
 
-Tree matching tests cover reordered and thinned traces, state IDs written in scientific notation, duplicate states, and draw-specific branch lengths. Both Snakemake plotting rules produced PDFs using all retained fixture states, including a two-chain fixed-cell run through LogCombiner. Single-tree mode reproduced the previous consensus predictions with the same seed.
+Tree matching tests cover repeated state IDs, mismatched counts and order, state IDs written in scientific notation, and draw-specific branch lengths. Tree parsing tests cover bare and quoted labels. Both Snakemake plotting rules produced PDFs using all retained fixture states, including a two-chain fixed-cell run through LogCombiner. Single-tree mode reproduced the previous consensus predictions with the same seed.

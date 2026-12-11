@@ -39,29 +39,27 @@ class TestTreePredictive(TestCase):
         np.testing.assert_allclose(upper[:2], [77, 99])
         np.testing.assert_array_equal([pooled[2:], lower[2:], upper[2:]], 0)
 
-    def test_sampled_trees_match_draws_by_state_after_burnin(self):
+    def test_sampled_trees_keep_repeated_states_in_file_order_after_burnin(self):
         base = {**POSTERIOR_ROW, "flipflop.lambda": 0.0, "flipflop.gamma": 0.0}
         table = pd.DataFrame([
-            {**base, "state": "10"},
+            {**base, "state": "2e+02", "flipflop.mu": "discarded"},
             {**base, "state": "9007199254740993", "flipflop.mu": 0.3},
-            {**base, "state": "100", "flipflop.mu": "unused"},
-            {**base, "state": "2e+02", "flipflop.mu": 0.7},
+            {**base, "state": "9007199254740993", "flipflop.mu": 0.7},
         ])
-        trace = predictive.read_posterior_log(StringIO(table.to_csv(sep="\t", index=False)), burnin=1)
+        trace = predictive.read_posterior_log(StringIO(table.to_csv(sep="\t", index=False)), burnin=0)
         with TemporaryDirectory() as directory:
             trees_file = Path(directory) / "posterior.trees"
             trees_file.write_text(
-                "#NEXUS\nBegin trees;\nTranslate 1 'sample A', 2 B;\n"
-                "TREE * STATE_200 = [&R] (1:1,2:1):2;\n"
-                "tree STATE_10 = [&R] (1:0,2:0);\n"
+                "#NEXUS\nBegin trees;\nTranslate 1 'sample A', 2 A6-2;\n"
+                "TREE * STATE_200 = [&R] (1:0,2:0);\n"
                 "tree STATE_9007199254740993 = [&R] (1:0,2:0):1;\n"
+                "tree STATE_9007199254740993 = [&R] (1:1,2:1):2;\n"
                 "End;\n"
             )
-            matched, trees = predictive.match_posterior_trees(trace, trees_file)
+            matched, trees = predictive.match_posterior_trees(trace, trees_file, burnin=1)
 
-        self.assertEqual(list(matched.index), ["9007199254740993", "2e+02"])
-        self.assertEqual([tree.name for tree in trees], ["STATE_9007199254740993", "STATE_200"])
-        self.assertEqual([tip.name for tip in trees[0].get_terminals()], ["sample A", "B"])
+        self.assertEqual(list(matched.index), ["9007199254740993"] * 2)
+        self.assertEqual([tip.name for tip in trees[0].get_terminals()], ["sample A", "A6-2"])
         draws = predictive.prepare_draws(matched, None, None, origin_frequencies=(1,) + (0,) * 9)
         n_loci = 5_000
         counts, paired = predictive.simulate_posterior(trees, draws, ["sample A"], n_loci, np.random.default_rng(22))
@@ -72,13 +70,14 @@ class TestTreePredictive(TestCase):
         expected = 0.1 + 0.8 * (1 - np.exp(-np.array([0.3 * 1, 0.7 * 3])))
         np.testing.assert_allclose(paired["sample A"].reshape(2, n_loci).mean(axis=1), expected, atol=0.01)
 
-    def test_tree_matching_rejects_ambiguous_or_unmatched_states(self):
+    def test_tree_matching_requires_equal_counts_and_state_order(self):
         with TemporaryDirectory() as directory:
             trees_file = Path(directory) / "posterior.trees"
-            for states, tree_names, error in (
-                (["2", "2e0"], ["STATE_2"], "Duplicate BEAST states"),
-                ([2], ["STATE_2", "STATE_02"], "Duplicate BEAST state 2"),
-                ([4], ["STATE_2"], "No BEAST states match"),
+            for states, tree_names, burnin, error in (
+                ([2, 4], ["STATE_4", "STATE_2"], 1, "BEAST state mismatch at row 1"),
+                ([2, 2], ["STATE_2", "STATE_4"], 0, "BEAST state mismatch at row 2"),
+                ([2, 4], ["STATE_2"], 0, r"log row count \(2\) differs from tree count \(1\)"),
+                ([2], ["STATE_2", "STATE_4"], 0, r"log row count \(1\) differs from tree count \(2\)"),
             ):
                 with self.subTest(states=states, tree_names=tree_names):
                     trees_file.write_text(
@@ -88,7 +87,17 @@ class TestTreePredictive(TestCase):
                     )
                     trace = pd.DataFrame(index=pd.Index(states, name="state"))
                     with self.assertRaisesRegex(ValueError, error):
-                        predictive.match_posterior_trees(trace, trees_file)
+                        predictive.match_posterior_trees(trace, trees_file, burnin=burnin)
+
+    def test_single_nexus_tree_preserves_quoted_labels_and_reads_bare_labels(self):
+        with TemporaryDirectory() as directory:
+            tree_file = Path(directory) / "consensus.tree"
+            tree_file.write_text(
+                "#NEXUS\nBegin trees; Translate 1 'sample A; side, 2 A6-3', 2 A6-2;\n"
+                "tree example = [&R] (1:0,2:0); End;\n"
+            )
+            tree = predictive.read_tree(tree_file)
+        self.assertEqual([tip.name for tip in tree.get_terminals()], ["sample A; side, 2 A6-3", "A6-2"])
 
     def test_rate_matrix_matches_original_phyfum(self):
         # Unnormalized two-cell generator from PHYFUM's TestFlipFlopModel.
